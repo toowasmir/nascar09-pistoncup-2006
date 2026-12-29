@@ -117,6 +117,19 @@ class Addition:
     template_name: str
 
 
+@dataclass
+class AliasEntry:
+    """A zero-copy BGFA directory alias.
+
+    ``name`` gets its own TOC record + FNV-1a-64 hash, but reuses the exact
+    ``(flag, type_index, offset_raw, zsize, delta)`` of ``target_name`` so no
+    payload bytes are written.
+    """
+
+    name: str
+    target_name: str
+
+
 class FieldWidthError(OverflowError):
     pass
 
@@ -175,12 +188,13 @@ def repack_archive_with_additions(src: bgfa.BGFAArchive,
                                   out_path: str,
                                   compress_level: int = 9,
                                   label: str = "",
-                                  progress: bool = True) -> dict:
+                                  progress: bool = True,
+                                  aliases: Sequence[AliasEntry] = ()) -> dict:
     """Rebuild a BGFA1.05 archive with replacements AND/OR added entries.
 
     Header updates (verified against vehicles.ast, swappables.ast,
     SPRINT.AST, MAPNUMBERS.AST, paint.ast, qkl_boot.ast, qkl_fe2ig.ast):
-      * 0x0c uint32 ``count``    -> src.count + len(additions)
+      * 0x0c uint32 ``count``    -> src.count + len(additions) + len(aliases)
       * 0x18 uint64 ``toc_size`` -> len(src.prelude) + new_count * src.stride
       * everything else (magic, opaque checksum @0x08, h10=0x40, h14=0,
         config @0x20, trailer @0x30, type-id prelude) is byte-preserved.
@@ -188,19 +202,25 @@ def repack_archive_with_additions(src: bgfa.BGFAArchive,
     Added entries copy ``flag`` and ``type_index`` from ``template_name``,
     compute ``hash8 = FNV-1a-64(new_name)``, NUL-pad ``name_raw`` to the
     template's fixed name width, and zlib-compress when ``flag == 0x11``.
-    If the source TOC was hash-sorted ascending by uint64 hash, the combined
-    TOC is sorted ascending; otherwise existing order is preserved and the
-    additions are appended.  Untouched payloads are stream-copied verbatim.
+    Aliases get their own TOC record (name + FNV-1a-64 hash) that reuses the
+    target's exact flag/type_index/offset/zsize/delta with zero extra payload
+    bytes.  If the source TOC was hash-sorted ascending by uint64 hash, the
+    combined TOC is sorted ascending; otherwise existing order is preserved
+    and the additions/aliases are appended.  Untouched payloads are
+    stream-copied verbatim.
     """
     c = src.cfg
     align = 1 << c.align_shift
     replacements = replacements or {}
     additions = list(additions or [])
+    aliases = list(aliases or [])
     t0 = time.time()
     if progress:
-        print(f"  repack{' + add' if additions else ''} {label or out_path}: "
-              f"{src.count} -> {src.count + len(additions)} entries "
-              f"(+{len(additions)} added, {len(replacements)} replaced), "
+        print(f"  repack{' + add' if (additions or aliases) else ''} "
+              f"{label or out_path}: "
+              f"{src.count} -> {src.count + len(additions) + len(aliases)} "
+              f"entries (+{len(additions)} added, +{len(aliases)} aliases, "
+              f"{len(replacements)} replaced), "
               f"off_w={c.off_width} zsize_w={c.zsize_width} "
               f"delta_w={c.delta_width} align={align} ...")
 
@@ -264,6 +284,42 @@ def repack_archive_with_additions(src: bgfa.BGFAArchive,
             "template": tmpl,
         })
 
+    written_names = set(existing_names) | set(seen_new)
+    seen_alias = set()
+    for alias in aliases:
+        if not isinstance(alias, AliasEntry):
+            raise TypeError("aliases must be AliasEntry instances")
+        if not alias.name or not alias.target_name:
+            raise ValueError(f"{label}: alias has empty name or target")
+        key = alias.name.upper()
+        if key in written_names or key in seen_alias:
+            raise ValueError(
+                f"{label}: alias {alias.name!r} duplicates an existing name")
+        tkey = alias.target_name.upper()
+        if tkey not in written_names:
+            raise KeyError(
+                f"{label}: alias target {alias.target_name!r} not found")
+        enc = alias.name.encode("latin-1")
+        if len(enc) >= c.name_size:
+            raise ValueError(
+                f"{label}: alias name {alias.name!r} ({len(enc)} bytes) does "
+                f"not fit archive name field {c.name_size} (needs NUL "
+                f"terminator)")
+        seen_alias.add(key)
+        name_raw = enc + b"\x00" * (c.name_size - len(enc))
+        hash8 = struct.pack("<Q", fnv1a64(alias.name))
+        work_items.append({
+            "kind": "alias",
+            "entry": None,
+            "name": alias.name,
+            "name_raw": name_raw,
+            "flag": None,
+            "type_index": None,
+            "hash8": hash8,
+            "hash_val": struct.unpack("<Q", hash8)[0],
+            "target_name": alias.target_name,
+        })
+
     all_hash_vals = [it["hash_val"] for it in work_items]
     if len(set(all_hash_vals)) != len(all_hash_vals):
         raise ValueError(f"{label}: duplicate 64-bit name hash in TOC")
@@ -282,7 +338,26 @@ def repack_archive_with_additions(src: bgfa.BGFAArchive,
     cursor = (dir_end + align - 1) & ~(align - 1)
 
     planned: List[dict] = []
+    planned_by_name: Dict[str, dict] = {}
     for it in work_items:
+        if it["kind"] == "alias":
+            planned.append({
+                "entry": None,
+                "name": it["name"],
+                "name_raw": it["name_raw"],
+                "flag": None,
+                "type_index": None,
+                "hash8": it["hash8"],
+                "offset": None,
+                "off_raw": None,
+                "zsize": None,
+                "delta": None,
+                "inline": None,
+                "from_src": False,
+                "kind": "alias",
+                "target_name": it["target_name"],
+            })
+            continue
         if it["kind"] == "existing":
             e = it["entry"]
             if e.index in replacements:
@@ -316,7 +391,7 @@ def repack_archive_with_additions(src: bgfa.BGFAArchive,
         _pack_checked(off_raw, c.off_width,
                       f"offset({it['name']}) [offset=0x{cursor:x} "
                       f"max=0x{limits['max_offset']:x}]")
-        planned.append({
+        plan = {
             "entry": it["entry"],
             "name": it["name"],
             "name_raw": it["name_raw"],
@@ -329,9 +404,26 @@ def repack_archive_with_additions(src: bgfa.BGFAArchive,
             "delta": delta,
             "inline": inline,
             "from_src": from_src,
-        })
+            "kind": it["kind"],
+        }
+        planned.append(plan)
+        planned_by_name[it["name"].upper()] = plan
         cursor += zsize
         cursor = (cursor + align - 1) & ~(align - 1)
+
+    for p in planned:
+        if p.get("kind") != "alias":
+            continue
+        target = planned_by_name.get(p["target_name"].upper())
+        if target is None:
+            raise KeyError(
+                f"{label}: alias target {p['target_name']!r} was not planned")
+        p["flag"] = target["flag"]
+        p["type_index"] = target["type_index"]
+        p["offset"] = target["offset"]
+        p["off_raw"] = target["off_raw"]
+        p["zsize"] = target["zsize"]
+        p["delta"] = target["delta"]
 
     limits = _format_width_limits(c)
     used_max_offset = max((p["offset"] for p in planned), default=0)
@@ -377,6 +469,8 @@ def repack_archive_with_additions(src: bgfa.BGFAArchive,
         out.write(dir_blob)
         src_read = src.src.read_at
         for p in planned:
+            if p.get("kind") == "alias":
+                continue  # zero-copy: aliases reuse their target's payload
             gap = p["offset"] - out.tell()
             if gap < 0:
                 raise AssertionError(
@@ -407,6 +501,7 @@ def repack_archive_with_additions(src: bgfa.BGFAArchive,
         "entries": new_count,
         "source_entries": src.count,
         "added": len(additions),
+        "aliases": len(aliases),
         "replaced": len(replacements),
         "was_hash_sorted": was_hash_sorted,
         "header_updates": {
@@ -432,7 +527,8 @@ def verify_added_archive(src: bgfa.BGFAArchive,
                          label: str = "",
                          full: bool = False,
                          sample_untouched: int = 8,
-                         raw_check_names: Optional[Sequence[str]] = None) -> dict:
+                         raw_check_names: Optional[Sequence[str]] = None,
+                         aliases: Sequence[AliasEntry] = ()) -> dict:
     """Re-open an archive produced by ``repack_archive_with_additions`` and
     verify it exhaustively.
 
@@ -445,6 +541,9 @@ def verify_added_archive(src: bgfa.BGFAArchive,
       * all entries are aligned and in-bounds;
       * every added entry resolves by name + hash, has the template's
         flag/type_index and decompresses to the exact expected bytes;
+      * every alias entry resolves by name + hash, reuses the exact
+        (offset, zsize, delta, flag, type_index) of its target and reads back
+        the exact target payload bytes;
       * every existing entry resolves and keeps flag/type/hash/name_raw;
         replacements decompress to exact expected bytes; untouched entries
         keep zsize/delta and decompress identically in ``full`` mode;
@@ -454,9 +553,10 @@ def verify_added_archive(src: bgfa.BGFAArchive,
     """
     replacements = replacements or {}
     additions = list(additions or [])
+    aliases = list(aliases or [])
     out_arc = bgfa.BGFAArchive(bgfa.SliceSource(out_path))
     try:
-        expected_count = src.count + len(additions)
+        expected_count = src.count + len(additions) + len(aliases)
         expected_toc = len(src.prelude) + expected_count * src.stride
         expected_header = bytearray(src.header_raw)
         struct.pack_into("<I", expected_header, 0x0C, expected_count)
@@ -547,6 +647,50 @@ def verify_added_archive(src: bgfa.BGFAArchive,
                 raise AssertionError(
                     f"{label}: added entry {add.name!r} payload mismatch")
             added_checked += 1
+
+        aliases_checked = 0
+        for alias in aliases:
+            if not isinstance(alias, AliasEntry):
+                raise AssertionError(
+                    f"{label}: non-AliasEntry in alias verification list")
+            e_out = out_by_name.get(alias.name.upper())
+            if e_out is None:
+                raise AssertionError(
+                    f"{label}: alias entry {alias.name!r} missing from output")
+            if e_out.name != alias.name:
+                raise AssertionError(
+                    f"{label}: alias entry name mismatch {e_out.name!r} != "
+                    f"{alias.name!r}")
+            if e_out.hash8 != struct.pack("<Q", fnv1a64(alias.name)):
+                raise AssertionError(
+                    f"{label}: alias entry {alias.name!r} hash mismatch")
+            enc = alias.name.encode("latin-1")
+            exp_name_raw = enc + b"\x00" * (src.cfg.name_size - len(enc))
+            if e_out.name_raw != exp_name_raw:
+                raise AssertionError(
+                    f"{label}: alias entry {alias.name!r} name_raw mismatch")
+            tgt = out_by_name.get(alias.target_name.upper())
+            if tgt is None:
+                raise AssertionError(
+                    f"{label}: alias {alias.name!r} target "
+                    f"{alias.target_name!r} missing from output")
+            if (e_out.offset, e_out.zsize, e_out.delta,
+                    e_out.flag, e_out.type_index) != (
+                    tgt.offset, tgt.zsize, tgt.delta,
+                    tgt.flag, tgt.type_index):
+                raise AssertionError(
+                    f"{label}: alias {alias.name!r} does not reuse target "
+                    f"{tgt.name!r} (offset/zsize/delta/flag/type mismatch)")
+            if out_arc.read_entry(e_out, verify=True) != out_arc.read_entry(
+                    tgt, verify=True):
+                raise AssertionError(
+                    f"{label}: alias {alias.name!r} payload differs from "
+                    f"target {tgt.name!r}")
+            aliases_checked += 1
+        if aliases_checked != len(aliases):
+            raise AssertionError(
+                f"{label}: verified {aliases_checked} aliases, expected "
+                f"{len(aliases)}")
 
         replaced_checked = 0
         full_checked = 0
@@ -658,6 +802,7 @@ def verify_added_archive(src: bgfa.BGFAArchive,
             "hash_sort_preserved": (not was_hash_sorted) or
                                    (out_hashes == sorted(out_hashes)),
             "added_checked": added_checked,
+            "aliases_checked": aliases_checked,
             "replaced_checked": replaced_checked,
             "full_payload_check": full,
             "untouched_checked_full": full_checked,

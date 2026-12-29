@@ -168,7 +168,7 @@ global `PaceCar_exterior.rsf` in `qkl_misc`.  Piston Cup therefore gets:
 
 ## 2. What the Builder Adds
 
-### 2.1 `qkl_boot.ast` (+29 entries for `trio`, +229 for `full`)
+### 2.1 `qkl_boot.ast` (+29 base entries for `trio`, +229 for `full`; +37 `PC_*.EDB` in default clutch workaround, §5)
 
 * Root `PISTONCUP.SRS` — clone of `SPRINT.SRS` with:
   `Series Index = 3`, `Series isDefault = 0`, `Series Screen Camera Index = 4`
@@ -211,7 +211,7 @@ global `PaceCar_exterior.rsf` in `qkl_misc`.  Piston Cup therefore gets:
   `_NUMBERBIG.XPR`, plus `PISTONCUP\PISTONCUP_LOGO.XPR`,
   `PISTONCUP\PISTONCUP_LOGO3D.XPR`, `PISTONCUP\PISTONCUP_BACKGROUND.XPR`.
 
-### 2.2 `qkl_fe2ig.ast` (+471 entries for `trio`, +477 for `full`)
+### 2.2 `qkl_fe2ig.ast` (+471 entries for `trio`, +477 for `full`; +37 zero-copy `PC_*.AST` aliases in default clutch workaround, §5)
 
 * `paint.ast` replacement: `SPRINT.AST` (+12 entries for trio: per-car
   PAINT_COL, TEAMOBJECTS, NUMBERSMALL, MAPNUMBER; plus
@@ -364,8 +364,11 @@ game dereferences `NULL + 0x4C`.  The builder now applies four fixes:
    AutoLoadEntries inside the 87 nested track `.AST`s are tagged
    `Classes="AND: Sprint, PistonCup"` (the 4 non-Sprint Craftsman/Nationwide
    `.GAL`s and all `FileAi`/`FilePlayer*` lines, including vanilla's missing
-   closing quotes, are left byte-identical), and all 37 nested Sprint `.EDB`
-   events become `Filter Properties = Sprint, PistonCup`.  `qkl_misc.ast` is
+   closing quotes, are left byte-identical).  By default the 37 nested Sprint
+   `.EDB`s are left byte-identical too; the 4th series instead gets its own
+   `PC_<EVENT>.EDB` clones (§5).  Only with the legacy
+   `--no-superspeedway-workaround` flag are the 37 nested Sprint `.EDB`s
+   tagged `Filter Properties = Sprint, PistonCup`.  `qkl_misc.ast` is
    repacked (not linked) so `Daytona.gal` gets the same
    `Classes="AND: Sprint, PistonCup"` tag and `VTV_Draft_PistonCup_TRAN.xpr`
    is cloned in; every other `qkl_misc` entry is preserved.
@@ -400,9 +403,157 @@ track `.EDB`s (including explicit `3mperformance400.AST -> MICHIGAN.GAL`), all
 3 cloned pit archives, the HDV physical model, all 40 pit-stop scripts,
 overlays in both locations and every untouched `qkl_misc` entry are verified.
 
+The legacy `--no-superspeedway-workaround` path still passes **219/219**
+checks (`work/trackfix_legacy/out`, 45.2 s), with 37 shared Sprint `.EDB`s
+tagged `Sprint, PistonCup` in `qkl_boot.ast` and in the 37 nested track
+`.AST`s.  The default path now uses the zero-copy workaround below.
+
 ---
 
-## 5. Caveats / Future Hooks
+## 5. Player Clutch Bug + Safe Zero-Copy 37-Track Workaround (default)
+
+### 5.1 Root cause: `0x82337760` reads `0x82ad6434[3] == "IDLE"` as a float
+
+`0x82337760` (`lfsx f0, r10, r11`) computes the player's auto-clutch target:
+
+* `r11` is selected at `0x823376f4`/`0x82337704` from
+  `*(u32*)0x82c84c98` (Track Type == Superspeedway).
+* Superspeedway tracks take the branch to the **7-entry** clutch table
+  `0x82ad64e0`; its index `[3]` is `0.96` (valid for Piston Cup Series
+  Index 3).  Live in-game Daytona testing proved launch/racing at 200 MPH.
+* All other tracks take the **3-entry** table `0x82ad6434`
+  (`[0]=0.90`, `[1]=0.91`, `[2]=1.20`).  Piston Cup's `Series Index = 3`
+  indexes out of bounds: `0x82ad6434[3] = 0x82ad6440`, which is the string
+  pointer `"IDLE"` (`0x82037250`), reinterpreted as float `-9.657166e-38`.
+  The resulting clutch value is pinned at `0.0`, so the player cannot launch
+  on any non-superspeedway track.
+
+**Exact 4-line NOBK permanent hook (`Series_ClutchTableIndex` at
+`0x8233775c`)** — redirect the non-superspeedway branch to the valid 7-entry
+table so index 3 reads `0.96` everywhere (only the second instruction's
+immediate changes; the 4-line block is the patch anchor):
+
+```asm
+# 0x82337754..0x82337760 — Series_ClutchTableIndex (0x8233775c)
+82337754: lis  r11, 0x82ad
+82337758: addi r11, r11, 0x64e0   # was 0x6434 (3-entry table; [3] = "IDLE")
+8233775c: slwi r10, r3, 2         # Series Index * 4
+82337760: lfsx f0, r10, r11       # Series 3 -> 0.96 (valid clutch)
+```
+
+Once NOBK ships that permanent hook, rebuild with
+`--no-superspeedway-workaround` to return to the compact shared-EDB layout.
+
+### 5.2 Safe zero-copy workaround (default, no XEX patch)
+
+The builder never touches the 37 vanilla Sprint `.EDB`s or any vanilla track
+`.EDB` in the default mode:
+
+1. **`qkl_boot.ast` `PC_<ORIG_STEM>.EDB` clones (+37 entries):**
+   * Top-level section header `<OrigStem>` -> `PC_<OrigHeader>` (exactly one
+     match, CRLF preserved).
+   * `Filter Properties = Sprint` -> `Filter Properties = PistonCup`.
+   * `Track Type = <anything>` -> `Track Type = Superspeedway` (exactly one
+     match; `TrackTypeID` is left unchanged so leaderboards stay accurate).
+   * For the 4 plate events (`DAYTONA500`, `PEPSI400`, `AARONS499`,
+     `UAW-FORD500`) the series-scoped `Sprint { ... }` sub-block is renamed
+     to `PistonCup { ... }`, so `0x82246400` still resolves
+     `RestrictorPlate = true` and the plate setup limits.
+   * Root boot scan `0x822bb430` sees **86 vanilla + 37 PC_* = 123 `.EDB`s**
+     (`<= 128` capacity).
+2. **`qkl_fe2ig.ast` zero-copy `PC_<ORIG_STEM>.AST` aliases (+37 TOC records,
+   0 payload bytes):**
+   * Each `AliasEntry(name, target_name)` gets its own FNV-1a-64 hash + TOC
+     record but reuses the exact `(flag, type_index, offset_raw, zsize, delta)`
+     of the real `<stem>.AST` track archive (matched case-insensitively,
+     37/37 matched), so `0x82237ce0` mounts `<event_stem>.AST` from
+     `qkl_fe2ig.ast` without duplicating any track payload.
+   * Nested track `.GAL`s keep the additive
+     `Classes="AND: Sprint, PistonCup"` patch (83 `.GAL` entries across 83
+     track `.AST`s) + `qkl_misc.ast!Daytona.gal`; nested track `.EDB`s stay
+     byte-identical to vanilla.
+   * `pistoncup\enginerestricted.ini` remains the vanilla Sprint clone, so
+     only the 4 plate tracks read restricted power via `RestrictorPlate = true`
+     and the other 33 tracks (Michigan/Bristol/Charlotte/etc.) run full
+     751-HP `EngineUnrestricted.ini`.
+3. **Repacker support:** `AliasEntry` is implemented in both
+   `build_add_driver.repack_archive_with_additions` (memory repacker +
+   `verify_added_archive`) and
+   `build_pistoncup_series._repack_archive_streaming` (2.3 GB fe2ig repacker
+   + `_verify_streamed_added_archive`).  It works for hash-sorted archives
+   too (sorted into TOC by hash) and writes zero extra payload bytes.
+
+Why the 4-line hook is still preferred long-term: it fixes the actual
+out-of-bounds read at `0x82337760` for every series, and lets the builder drop
+the 37 `PC_*.EDB` + 37 `PC_*.AST` workaround entries via
+`--no-superspeedway-workaround`.
+
+### 5.3 Default workaround verification (`work/trackfix_test/out`, 48.3 s)
+
+```
+python tools/convert/build_pistoncup_series.py \
+  --extracted-dir "D:\Games\NASCAR09-NOBK-Online\Game_Extracted_Vanilla" \
+  --zip "C:\Users\msbas\Desktop\Piston Cup 2006 + patcher by racerspeed22\PCRS2006.zip" \
+  --out-dir work/trackfix_test/out \
+  --work-dir work/trackfix_test/work --preset trio
+```
+
+* **234/234 verification checks passed**, exit 0.
+* `qkl_boot.ast`: 4286 -> 4352 entries (+66 added, 4 replaced), `.EDB` total
+  **123 <= 128**; all 37 vanilla Sprint `.EDB`s byte-identical to vanilla
+  (meta + payload + `Filter Properties = Sprint`, not `PistonCup`).
+* All 37 `PC_*.EDB` clones exist with `PC_` header, `Filter Properties =
+  PistonCup`, `Track Type = Superspeedway`, preserved `TrackTypeID`; the 4
+  plate tracks (`DAYTONA500`, `PEPSI400`, `AARONS499`, `UAW-FORD500`) have
+  the `PistonCup` block + `RestrictorPlate = true`.
+* `qkl_fe2ig.ast`: 1502 -> **2012 entries** (+473 added, **+37 aliases**, 90
+  replaced); output size **2,373,080,672 bytes** (vanilla 2,347,261,037 B,
+  delta +25,819,635 B ~24.6 MiB) — the 37 aliases add only TOC bytes, not
+  780 MB of duplicate track data.
+* All 37 `PC_*.AST` aliases share exact `(offset, zsize, delta)` + flag/type
+  with their target track `.AST` and resolve to patched `.GAL` payloads;
+  explicit checks cover `PC_3MPERFORMANCE400.EDB` and
+  `PC_3MPERFORMANCE400.AST -> MICHIGAN.GAL` with patched
+  `Classes="AND: Sprint, PistonCup"`.  Nested track `.EDB`s stay untouched
+  (37 vanilla unpatched by design).
+* Legacy `--no-superspeedway-workaround` build: **219/219 checks passed**
+  (`work/trackfix_legacy/out`, 45.2 s; +473 added / 0 aliases, 37 shared EDB
+  tags in boot + nested tracks, 2,373,076,512 B fe2ig).
+
+---
+
+## 6. Authentic Per-Driver 43-Car NASCAR 09 Ratings
+
+PCRS2006's NR2003 `[AIParamMean]`/`[AIParamDeviation]` values are nearly flat
+and all `CareerStats`/`CurrentYearStats` are zero, so the builder blends the
+real AI parameters with a deterministic per-driver seed
+`(overall 0-100, style)`:
+
+* `PISTONCUP_DRIVER_SEEDS` maps **43/43 active `Cars.lst` filenames
+  (lowercase)** with 0 missing / 0 extra (verified against `PCRS2006.zip`).
+* 8 archetypes in `STYLE_MODIFIERS`: `balanced`, `veteran`, `aggressive`,
+  `short_track`, `superspeedway`, `speedway`, `road_course`, `qualifier`.
+* `nr2003_ratings_to_veh(ai_mean, ai_deviation, *, overall, style)` produces
+  all 14 `.VEH` ratings; `_snap_chase()` maps overall+AI form to the authentic
+  vanilla `ChaseRating` ladder (`0/5/25/50/75/90/95`).
+* Unknown filenames fall back deterministically (SHA-256 of the filename) to
+  an overall 40–84 and a stable style; no runtime randomness.
+* `make_veh(..., car)` replaces every `.VEH` stat line:
+  `ChaseRating` & `CompletedLaps%` as integers, `Speed*` as `%.2f`,
+  `Consistency` through `Courtesy` (including `Status`) as `%.1f`.
+* Example trio ratings (verified exactly in the output):
+  * McQueen: `ChaseRating=95`, `SpeedSpeedway=98.35`, `SpeedQualify=100.00`,
+    `Consistency=92.1`, `Courtesy=88.6`, `CompletedLaps%=96`.
+  * King: `ChaseRating=95`, `SpeedSpeedway=99.00`, `Courtesy=99.0`,
+    `Consistency=95.0`, `CompletedLaps%=98`.
+  * Hicks: `ChaseRating=95`, `SpeedSpeedway=98.70`, `Aggression=95.0`,
+    `Courtesy=53.2`, `CompletedLaps%=95`.
+* Across the full 43-car roster the mapper produces 42 distinct
+  `SpeedSpeedway` values (verification asserts `>= 30` when `len(specs) >= 40`).
+
+---
+
+## 7. Caveats / Future Hooks
 
 * **In-game launch not part of this automated build**: the archive/texture/RSF
   checks are static; the guest-side claims (SeriesManager dynamic enumeration,
@@ -435,8 +586,13 @@ overlays in both locations and every untouched `qkl_misc` entry are verified.
   because `build_add_driver.repack_archive_with_additions` rejects compressed
   additions that do not shrink; stored `.ALT` entries already exist in vanilla
   (130/157).
+* **Clutch workaround vs NOBK hook**: the default 37 `PC_*.EDB`/`PC_*.AST`
+  workaround is safe and verified but adds 74 TOC records across two archives.
+  Once NOBK's 4-line `Series_ClutchTableIndex` hook (§5.1) is deployed, pass
+  `--no-superspeedway-workaround` to build the legacy shared-EDB layout
+  without any `PC_*` entries.
 
-## 6. Artifacts
+## 8. Artifacts
 
 * `work/pistoncup_series_test/out/` — ready-to-test modded game folder (trio).
 * `work/pistoncup_series_test/out_full/` — full 43-car roster build.

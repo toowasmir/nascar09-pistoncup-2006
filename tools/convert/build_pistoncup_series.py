@@ -84,6 +84,7 @@ if _REPO_ROOT not in sys.path:
 from tools.convert import car_to_n09, garage_banner, threedo_to_rsf, xpr_mip  # noqa: E402
 from tools.convert.build_add_driver import (  # noqa: E402
     Addition,
+    AliasEntry,
     _encode_payload,
     _format_width_limits,
     _pack_checked,
@@ -175,6 +176,22 @@ GAL_SPRINT_RE = re.compile(rb'Classes="AND: Sprint"', re.IGNORECASE)
 GAL_SPRINT_PATCHED = b'Classes="AND: Sprint, PistonCup"'
 EDB_SPRINT_RE = re.compile(rb'Filter Properties = Sprint', re.IGNORECASE)
 EDB_SPRINT_PATCHED = b'Filter Properties = Sprint, PistonCup'
+
+# Sprint Cup series index 3 reads the 3-entry non-superspeedway clutch table
+# 0x82ad6434[3] == ptr("IDLE") as a float (-> 0.0 auto-clutch pin) at
+# 0x82337760.  The safe workaround leaves all 37 vanilla Sprint .EDBs
+# untouched and adds 37 PistonCup-only "PC_<EVENT>.EDB" entries (Track Type =
+# Superspeedway -> 7-entry table 0x82ad64e0[3] = 0.96) plus zero-copy
+# "PC_<EVENT>.AST" aliases in qkl_fe2ig.ast pointing at the patched track ASTs.
+PC_EDB_PREFIX = "PC_"
+PLATE_EVENT_STEMS = frozenset({
+    "DAYTONA500", "PEPSI400", "AARONS499", "UAW-FORD500",
+})
+EDB_FILTER_SPRINT_RE = re.compile(rb"(?im)^[ \t]*Filter Properties = Sprint[ \t]*\r?$")
+EDB_TRACK_TYPE_RE = re.compile(rb"(?im)^([ \t]*Track Type = )[^\r\n]*")
+EDB_SPRINT_BLOCK_RE = re.compile(rb"(?m)^([ \t]*)Sprint([ \t]*\r?\n[ \t]*\{\r?\n)")
+EDB_PISTONCUP_BLOCK_RE = re.compile(
+    rb"(?m)^[ \t]*PistonCup[ \t]*\r?\n[ \t]*\{\r?\n")
 
 
 class BuildError(RuntimeError):
@@ -297,6 +314,208 @@ MAKE_CLASSES = {
     0: "Chevy", 1: "Ford", 2: "Dodge", 3: "Toyota", 4: "Chevy",
     5: "Dodge", 6: "Toyota", 7: "Dodge", 8: "Ford", 9: "Chevy",
 }
+
+# ---------------------------------------------------------------------------
+# Authentic per-driver ratings (NR2003 AI params + Piston Cup seed).
+#
+# PCRS2006's [AIParamMean]/[AIParamDeviation] values are nearly flat across
+# drivers and all CareerStats/CurrentYearStats are zero, so a driver's
+# character + skill tier is encoded as an (overall 0-100, style) seed.  The
+# mapper blends that seed with the car's real NR2003 AI parameters into the
+# 14 NASCAR 09 .VEH rating fields.
+# ---------------------------------------------------------------------------
+PISTONCUP_DRIVER_SEEDS: Dict[str, Tuple[int, str]] = {
+    # filename (lowercase): (overall 0-100, archetype style)
+    "mcq.cup.car": (97, "balanced"),
+    "king.cup.car": (95, "veteran"),
+    "hicks.cup.car": (94, "aggressive"),
+    "earnhardtjr.cup.car": (91, "superspeedway"),
+    "28axler.cup.car": (90, "short_track"),
+    "34d'agostino.cup.car": (89, "speedway"),
+    "marcus.cup.car": (88, "road_course"),
+    "armstrong.cup.car": (87, "aggressive"),
+    "61jcleanair.cup.car": (86, "veteran"),
+    "icar.cup.car": (85, "balanced"),
+    "4cornfuel#2.cup.car": (85, "speedway"),
+    "84apex.cup.car": (84, "qualifier"),
+    "25schooner 2023.cup.car": (80, "short_track"),
+    "52scruggsd.cup.car": (79, "veteran"),
+    "93egearson.cup.car": (78, "qualifier"),
+    "90wipeout#1.cup.car": (76, "aggressive"),
+    "vanderspin.cup.car": (75, "road_course"),
+    "oaks.cup.car": (73, "veteran"),
+    "racingtire.cup.car": (68, "speedway"),
+    "63revkins.cup.car": (66, "short_track"),
+    "92mclutchburn.cup.car": (64, "road_course"),
+    "98dangerford - .cup.car": (63, "aggressive"),
+    "101candyman.cup.car": (61, "qualifier"),
+    "121shiftright.cup.car": (59, "superspeedway"),
+    "117carlow#2.cup.car": (57, "balanced"),
+    "11shortclutch.cup.car": (55, "short_track"),
+    "21brakeston2023.cup.car": (48, "speedway"),
+    "22sparetire2023.cup.car": (47, "road_course"),
+    "00wheelson.cup.car": (46, "superspeedway"),
+    "flywheel.cup.car": (45, "qualifier"),
+    "64rutherford.cup.car": (42, "veteran"),
+    "45handbrake - 2023 fms.cup.car": (33, "aggressive"),
+    "58oilchanger.cup.car": (32, "road_course"),
+    "54blamer.cup.car": (31, "short_track"),
+    "56curber.cup.car": (30, "speedway"),
+    "74petrolski.cup.car": (28, "superspeedway"),
+    "76crotor.cup.car": (23, "balanced"),
+    "79inngas.cup.car": (22, "road_course"),
+    "82leadfoot.cup.car": (21, "superspeedway"),
+    "70mullvihill.cup.car": (20, "short_track"),
+    "73motorkrass.cup.car": (19, "qualifier"),
+    "36carbureski.cup.car": (18, "road_course"),
+    "39shields.cup.car": (17, "aggressive"),
+}
+
+STYLE_MODIFIERS = {
+    #                short super speedway road  qual agg cons fit intim stat rep court laps
+    "balanced":     dict(short=0, super=0, speedway=0, road=0, qualify=0, agg=0, cons=0, fit=0, intim=0, status=0, rep=0, court=8, laps=0),
+    "veteran":      dict(short=0, super=3, speedway=2, road=2, qualify=0, agg=-10, cons=5, fit=2, intim=2, status=5, rep=5, court=18, laps=2),
+    "aggressive":   dict(short=4, super=2, speedway=2, road=-2, qualify=2, agg=13, cons=-4, fit=0, intim=11, status=1, rep=0, court=-28, laps=-1),
+    "short_track":  dict(short=7, super=-2, speedway=0, road=-2, qualify=2, agg=2, cons=0, fit=0, intim=2, status=0, rep=0, court=2, laps=0),
+    "superspeedway": dict(short=-2, super=7, speedway=2, road=-2, qualify=3, agg=1, cons=0, fit=0, intim=1, status=0, rep=0, court=4, laps=0),
+    "speedway":     dict(short=0, super=2, speedway=6, road=-2, qualify=1, agg=0, cons=1, fit=0, intim=0, status=1, rep=1, court=4, laps=0),
+    "road_course":  dict(short=-3, super=-2, speedway=-1, road=7, qualify=1, agg=-1, cons=1, fit=1, intim=-1, status=0, rep=0, court=6, laps=0),
+    "qualifier":    dict(short=1, super=1, speedway=1, road=-1, qualify=7, agg=1, cons=-1, fit=0, intim=0, status=0, rep=0, court=2, laps=0),
+}
+
+CHASE_STEPS = (0, 5, 25, 50, 75, 90, 95)
+
+VEH_STAT_KEYS = (
+    "ChaseRating", "SpeedShortTrack", "SpeedSuperSpeedway",
+    "SpeedSpeedway", "SpeedRoadCourse", "SpeedQualify", "Consistency",
+    "Fitness", "Intimidation", "Aggression", "Status", "Reputation",
+    "Courtesy", "CompletedLaps%",
+)
+
+
+def _clamp(v: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, v))
+
+
+def _snap_chase(v: float) -> int:
+    # Authentic vanilla ChaseRating ladder, with Piston Cup tier thresholds.
+    for threshold, rating in ((92, 95), (82, 90), (70, 75), (55, 50),
+                              (35, 25), (24, 5)):
+        if v >= threshold:
+            return rating
+    return 0
+
+
+def nr2003_ratings_to_veh(ai_mean: Optional[dict], ai_dev: Optional[dict], *,
+                          overall: int, style: str) -> dict:
+    """Map NR2003 AIParamMean/Deviation (+ seed) to NASCAR 09 .VEH ratings."""
+    m = ai_mean or {}
+    dv = ai_dev or {}
+    st = STYLE_MODIFIERS[style]
+
+    def d(key: str, scale: float = 50.0) -> float:
+        return _clamp((float(m.get(key, 1.0)) - 1.0) * scale, -12.0, 12.0)
+
+    def dev(key: str) -> float:
+        return _clamp((float(dv.get(key, 0.1)) - 0.1) * 30.0, -4.0, 8.0)
+
+    ov = float(overall)
+    speed_base = 45.0 + 0.55 * ov
+    qual_base = 45.0 + 0.58 * ov
+    pers_base = 45.0 + 0.48 * ov
+    status_base = 43.0 + 0.50 * ov
+
+    out: Dict[str, object] = {}
+    out["ChaseRating"] = int(_snap_chase(
+        ov
+        + 0.14 * d("aiParamDriverFinishing")
+        + 0.10 * d("aiParamDriverConsistency")
+        + 0.08 * d("aiParamDriverQualifying")
+        + 0.05 * d("aiParamVehicleReliability")
+    ))
+    out["SpeedShortTrack"] = round(_clamp(
+        speed_base + st["short"] + 0.35 * d("aiParamDriverShortTrack")
+        + 0.15 * d("aiParamVehicleChassis"), 50, 99), 2)
+    out["SpeedSuperSpeedway"] = round(_clamp(
+        speed_base + st["super"] + 0.35 * d("aiParamDriverSuperspeedway")
+        + 0.15 * d("aiParamVehicleAero") + 0.10 * d("aiParamVehicleEngine"),
+        50, 99), 2)
+    out["SpeedSpeedway"] = round(_clamp(
+        speed_base + st["speedway"] + 0.35 * d("aiParamDriverSpeedway")
+        + 0.10 * d("aiParamVehicleAero") + 0.10 * d("aiParamVehicleEngine")
+        + 0.05 * d("aiParamVehicleChassis"), 50, 99), 2)
+    out["SpeedRoadCourse"] = round(_clamp(
+        speed_base + st["road"] + 0.45 * d("aiParamDriverRoadCourse")
+        + 0.10 * d("aiParamVehicleChassis")
+        + 0.05 * d("aiParamDriverConsistency"), 50, 99), 2)
+    out["SpeedQualify"] = round(_clamp(
+        qual_base + st["qualify"] + 0.45 * d("aiParamDriverQualifying")
+        + 0.10 * d("aiParamVehicleEngine") + 0.05 * d("aiParamVehicleAero"),
+        50, 100), 2)
+    out["Consistency"] = round(_clamp(
+        pers_base + st["cons"] + 0.45 * d("aiParamDriverConsistency")
+        + 0.10 * d("aiParamDriverFinishing")
+        + 0.10 * d("aiParamVehicleReliability")
+        - 0.20 * dev("aiParamDriverConsistency"), 50, 95), 1)
+    out["Fitness"] = round(_clamp(
+        pers_base + st["fit"] + 0.35 * d("aiParamDriverConsistency")
+        + 0.20 * d("aiParamDriverFinishing")
+        + 0.15 * d("aiParamPitcrewConsistency"), 50, 95), 1)
+    out["Intimidation"] = round(_clamp(
+        pers_base + st["intim"] + 0.30 * d("aiParamDriverAggression")
+        + 0.20 * d("aiParamDriverFinishing")
+        + 0.10 * d("aiParamDriverConsistency"), 50, 95), 1)
+    out["Aggression"] = round(_clamp(
+        pers_base + st["agg"] + 0.55 * d("aiParamDriverAggression")
+        + 0.10 * d("aiParamDriverQualifying")
+        + 0.20 * dev("aiParamDriverAggression"), 50, 95), 1)
+    out["Status"] = round(_clamp(
+        status_base + st["status"] + 0.25 * d("aiParamDriverFinishing")
+        + 0.20 * d("aiParamDriverConsistency")
+        + 0.15 * d("aiParamDriverQualifying")
+        + 0.10 * d("aiParamPitcrewStrategy"), 50, 95), 1)
+    out["Reputation"] = round(_clamp(
+        status_base + 1.0 + st["rep"] + 0.30 * d("aiParamDriverFinishing")
+        + 0.20 * d("aiParamDriverConsistency")
+        + 0.10 * d("aiParamDriverAggression")
+        + 0.10 * d("aiParamPitcrewStrategy"), 50, 95), 1)
+    out["Courtesy"] = round(_clamp(
+        100.0 - 0.20 * ov + st["court"]
+        - 0.50 * d("aiParamDriverAggression")
+        + 0.20 * d("aiParamDriverConsistency"), 10, 100), 1)
+    out["CompletedLaps%"] = round(_clamp(
+        84.0 + 0.12 * ov + st["laps"] + 0.25 * d("aiParamVehicleReliability")
+        + 0.20 * d("aiParamDriverConsistency")
+        + 0.10 * d("aiParamDriverFinishing")
+        + 0.10 * d("aiParamPitcrewConsistency"), 80, 99))
+    return out
+
+
+def _driver_seed(car_file: str) -> Tuple[int, str]:
+    """Resolve a driver's (overall, style) seed, with deterministic fallback."""
+    key = (car_file or "").replace("/", "\\").split("\\")[-1].lower()
+    hit = PISTONCUP_DRIVER_SEEDS.get(key)
+    if hit is not None:
+        return hit
+    # Deterministic hash fallback for unknown filenames (mid-pack, fixed style).
+    digest = hashlib.sha256(key.encode("utf-8", "replace")).digest()
+    overall = 40 + (digest[0] % 45)
+    styles = tuple(STYLE_MODIFIERS)
+    return overall, styles[digest[1] % len(styles)]
+
+
+def format_veh_rating_lines(ratings: Dict[str, object]) -> Dict[str, str]:
+    """Format all 14 .VEH rating lines (integer for ChaseRating/Laps%)."""
+    out: Dict[str, str] = {}
+    for key in VEH_STAT_KEYS:
+        val = ratings[key]
+        if key in ("ChaseRating", "CompletedLaps%"):
+            out[key] = f"{key}={int(round(float(val)))}"
+        elif key.startswith("Speed"):
+            out[key] = f"{key}={float(val):.2f}"
+        else:
+            out[key] = f"{key}={float(val):.1f}"
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -430,7 +649,8 @@ def _fit_font(draw: ImageDraw.ImageDraw, text: str, max_w: int, max_h: int,
 # ---------------------------------------------------------------------------
 # .VEH / .ALT generation
 # ---------------------------------------------------------------------------
-def make_veh(template_bytes: bytes, spec: CarSpec) -> bytes:
+def make_veh(template_bytes: bytes, spec: CarSpec,
+             car: Optional[car_reader.CupCar] = None) -> bytes:
     text = template_bytes.decode("latin-1")
     text = car_to_n09._replace_ini_line(text, "HDVehicle", f"HDVehicle={SERIES_HDV}")
     text = car_to_n09._replace_ini_line(text, "MapNumberGraphic",
@@ -441,16 +661,30 @@ def make_veh(template_bytes: bytes, spec: CarSpec) -> bytes:
     text = car_to_n09._replace_ini_line(text, "Classes", f'Classes="{spec.classes}"')
     r, g, b = spec.color
     text = car_to_n09._replace_ini_line(text, "Color", f"Color=({r},{g},{b})")
+    if car is not None:
+        overall, style = _driver_seed(spec.car_file)
+        ratings = nr2003_ratings_to_veh(
+            car.ai_mean(), car.ai_deviation(), overall=overall, style=style)
+        rating_lines = format_veh_rating_lines(ratings)
+        for key in VEH_STAT_KEYS:
+            text = car_to_n09._replace_ini_line(text, key, rating_lines[key])
     text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
     out = text.encode("latin-1")
-    needles = (
+    needles = [
         b"HDVehicle=" + SERIES_HDV.encode("latin-1") + b"\r\n",
         b"\r\nNumber=" + spec.number.encode("latin-1") + b"\r\n",
         b'Driver="' + spec.driver.encode("latin-1") + b'"',
         b'Classes="' + spec.classes.encode("latin-1") + b'"',
         b"MapNumberGraphic=" + spec.map_graphic.encode("latin-1"),
         f"Color=({r},{g},{b})".encode("latin-1"),
-    )
+    ]
+    if car is not None:
+        for key in VEH_STAT_KEYS:
+            line = rating_lines[key].encode("latin-1")
+            if out.count(b"\r\n" + line + b"\r\n") != 1:
+                raise BuildError(
+                    f".VEH {spec.veh_name}: rating line {line!r} missing or "
+                    f"ambiguous after replacement")
     for needle in needles:
         if needle not in out:
             raise BuildError(f".VEH {spec.veh_name}: missing expected field {needle!r}")
@@ -1023,6 +1257,84 @@ def _patch_edb_sprint(data: bytes, label: str) -> Tuple[bytes, int]:
     return EDB_SPRINT_RE.sub(EDB_SPRINT_PATCHED, data, count=1), 1
 
 
+def _build_pc_edb(orig_name: str, raw: bytes, cfg_name_size: int) -> Tuple[str, bytes, bool]:
+    """Build a PistonCup-only ``PC_<EVENT>.EDB`` clone of a Sprint .EDB.
+
+    * renames the top-level section header ``<OrigStem>`` -> ``PC_<OrigHeader>``
+    * ``Filter Properties = Sprint`` -> ``PistonCup``
+    * ``Track Type = <...>`` -> ``Superspeedway`` (TrackTypeID stays intact)
+    * renames the 4 plate tracks' series-scoped ``Sprint { ... }`` sub-block
+      to ``PistonCup { ... }`` so their RestrictorPlate setup still resolves.
+    """
+    stem = orig_name.rsplit(".", 1)[0]
+    if not orig_name.lower().endswith(".edb"):
+        raise BuildError(f"{orig_name}: not an .edb entry")
+    new_name = f"{PC_EDB_PREFIX}{stem}.EDB"
+    if len(stem) + len(PC_EDB_PREFIX) >= 60:
+        raise BuildError(f"{orig_name}: new stem too long for 64-byte buffer")
+    if len(new_name.encode("latin-1")) >= cfg_name_size:
+        raise BuildError(
+            f"{orig_name}: new name {new_name!r} too long for archive name "
+            f"field {cfg_name_size}")
+
+    # 1. Rename the top-level section header exactly once (preserve CRLF).
+    stem_lower = stem.lower().encode("latin-1")
+    lines = raw.splitlines(keepends=True)
+    header_hits = 0
+    for i, line in enumerate(lines):
+        content = line.rstrip(b"\r\n")
+        eol = line[len(content):]
+        stripped = content.strip()
+        if not stripped:
+            continue
+        if stripped.startswith(b";") or stripped.startswith(b"//"):
+            continue
+        if stripped.lower() == stem_lower:
+            lead_len = content.find(stripped)
+            new_content = (content[:lead_len] + PC_EDB_PREFIX.encode("latin-1")
+                           + stripped + content[lead_len + len(stripped):])
+            lines[i] = new_content + eol
+            header_hits += 1
+    if header_hits != 1:
+        raise BuildError(
+            f"{orig_name}: expected 1 EDB header {stem!r}, found {header_hits}")
+    data = b"".join(lines)
+
+    # 2. Filter Properties = PistonCup (exact count == 1).
+    if data.count(b"Filter Properties = Sprint") != 1:
+        raise BuildError(
+            f"{orig_name}: expected 1 'Filter Properties = Sprint', found "
+            f"{data.count(b'Filter Properties = Sprint')}")
+    data = data.replace(
+        b"Filter Properties = Sprint", b"Filter Properties = PistonCup", 1)
+    if b"Filter Properties = PistonCup" not in data:
+        raise BuildError(f"{orig_name}: Filter Properties rewrite failed")
+
+    # 3. Track Type = Superspeedway (exact count == 1; preserve spacing/CRLF).
+    tt_matches = list(EDB_TRACK_TYPE_RE.finditer(data))
+    if len(tt_matches) != 1:
+        raise BuildError(
+            f"{orig_name}: expected 1 'Track Type =' line, found "
+            f"{len(tt_matches)}")
+    data = EDB_TRACK_TYPE_RE.sub(
+        lambda m: m.group(1) + b"Superspeedway", data, count=1)
+    if data.count(b"Track Type = Superspeedway") != 1:
+        raise BuildError(f"{orig_name}: Track Type rewrite failed")
+
+    # 4. Rename the series-scoped Sprint sub-block (only the 4 plate tracks).
+    block_matches = list(EDB_SPRINT_BLOCK_RE.finditer(data))
+    if len(block_matches) > 1:
+        raise BuildError(
+            f"{orig_name}: found {len(block_matches)} Sprint sub-blocks")
+    had_sprint_block = bool(block_matches)
+    if had_sprint_block:
+        data = EDB_SPRINT_BLOCK_RE.sub(
+            lambda m: m.group(1) + b"PistonCup" + m.group(2), data, count=1)
+        if not EDB_PISTONCUP_BLOCK_RE.search(data):
+            raise BuildError(f"{orig_name}: PistonCup sub-block rename failed")
+    return new_name, data, had_sprint_block
+
+
 def _patch_overlay_file(data: bytes, filename: str, label: str) -> bytes:
     rule = OVERLAY_PISTONCUP_PATCHES.get(filename.lower())
     if rule is None:
@@ -1045,6 +1357,7 @@ def _repack_archive_streaming(
     label: str = "",
     compress_level: int = 9,
     progress: bool = True,
+    aliases: Sequence[AliasEntry] = (),
 ) -> dict:
     """BGFA repack with additions where replacement values may be file paths.
 
@@ -1053,16 +1366,21 @@ def _repack_archive_streaming(
     stored entries only and is streamed straight into the output, so multi-GB
     archives can reference large patched nested archives without holding them
     in memory.  Untouched payloads are stream-copied verbatim from ``src``.
+    ``aliases`` add zero-copy TOC records reusing their target's final
+    (flag, type_index, offset_raw, zsize, delta) without writing payload bytes.
     """
     c = src.cfg
     align = 1 << c.align_shift
     replacements = replacements or {}
     additions = list(additions or [])
+    aliases = list(aliases or [])
     t0 = time.time()
     if progress:
-        print(f"  repack{' + add' if additions else ''} {label or out_path}: "
-              f"{src.count} -> {src.count + len(additions)} entries "
-              f"(+{len(additions)} added, {len(replacements)} replaced), "
+        print(f"  repack{' + add' if (additions or aliases) else ''} "
+              f"{label or out_path}: "
+              f"{src.count} -> {src.count + len(additions) + len(aliases)} "
+              f"entries (+{len(additions)} added, +{len(aliases)} aliases, "
+              f"{len(replacements)} replaced), "
               f"off_w={c.off_width} zsize_w={c.zsize_width} "
               f"delta_w={c.delta_width} align={align} ...")
 
@@ -1128,6 +1446,42 @@ def _repack_archive_streaming(
             "template": tmpl,
         })
 
+    written_names = set(existing_names) | set(seen_new)
+    seen_alias = set()
+    for alias in aliases:
+        if not isinstance(alias, AliasEntry):
+            raise TypeError("aliases must be AliasEntry instances")
+        if not alias.name or not alias.target_name:
+            raise ValueError(f"{label}: alias has empty name or target")
+        key = alias.name.upper()
+        if key in written_names or key in seen_alias:
+            raise ValueError(
+                f"{label}: alias {alias.name!r} duplicates an existing name")
+        tkey = alias.target_name.upper()
+        if tkey not in written_names:
+            raise KeyError(
+                f"{label}: alias target {alias.target_name!r} not found")
+        enc = alias.name.encode("latin-1")
+        if len(enc) >= c.name_size:
+            raise ValueError(
+                f"{label}: alias name {alias.name!r} ({len(enc)} bytes) does "
+                f"not fit archive name field {c.name_size} (needs NUL "
+                f"terminator)")
+        seen_alias.add(key)
+        name_raw = enc + b"\x00" * (c.name_size - len(enc))
+        hash8 = struct.pack("<Q", fnv1a64(alias.name))
+        work_items.append({
+            "kind": "alias",
+            "entry": None,
+            "name": alias.name,
+            "name_raw": name_raw,
+            "flag": None,
+            "type_index": None,
+            "hash8": hash8,
+            "hash_val": struct.unpack("<Q", hash8)[0],
+            "target_name": alias.target_name,
+        })
+
     all_hash_vals = [it["hash_val"] for it in work_items]
     if len(set(all_hash_vals)) != len(all_hash_vals):
         raise ValueError(f"{label}: duplicate 64-bit name hash in TOC")
@@ -1140,10 +1494,29 @@ def _repack_archive_streaming(
     cursor = (dir_end + align - 1) & ~(align - 1)
 
     planned: List[dict] = []
+    planned_by_name: Dict[str, dict] = {}
     for it in work_items:
         kind = "src"
         inline = None
         rep_path: Optional[str] = None
+        if it["kind"] == "alias":
+            planned.append({
+                "entry": None,
+                "name": it["name"],
+                "name_raw": it["name_raw"],
+                "flag": None,
+                "type_index": None,
+                "hash8": it["hash8"],
+                "offset": None,
+                "off_raw": None,
+                "zsize": None,
+                "delta": None,
+                "inline": None,
+                "path": None,
+                "kind": "alias",
+                "target_name": it["target_name"],
+            })
+            continue
         if it["kind"] == "existing":
             e = it["entry"]
             if e.index in replacements:
@@ -1183,7 +1556,7 @@ def _repack_archive_streaming(
         _pack_checked(off_raw, c.off_width,
                       f"offset({it['name']}) [offset=0x{cursor:x} "
                       f"max=0x{limits['max_offset']:x}]")
-        planned.append({
+        plan = {
             "entry": it["entry"],
             "name": it["name"],
             "name_raw": it["name_raw"],
@@ -1197,9 +1570,25 @@ def _repack_archive_streaming(
             "inline": inline,
             "path": rep_path,
             "kind": kind,
-        })
+        }
+        planned.append(plan)
+        planned_by_name[it["name"].upper()] = plan
         cursor += zsize
         cursor = (cursor + align - 1) & ~(align - 1)
+
+    for p in planned:
+        if p.get("kind") != "alias":
+            continue
+        target = planned_by_name.get(p["target_name"].upper())
+        if target is None:
+            raise KeyError(
+                f"{label}: alias target {p['target_name']!r} was not planned")
+        p["flag"] = target["flag"]
+        p["type_index"] = target["type_index"]
+        p["offset"] = target["offset"]
+        p["off_raw"] = target["off_raw"]
+        p["zsize"] = target["zsize"]
+        p["delta"] = target["delta"]
 
     limits = _format_width_limits(c)
     used_max_offset = max((p["offset"] for p in planned), default=0)
@@ -1241,6 +1630,8 @@ def _repack_archive_streaming(
         out.write(dir_blob)
         src_read = src.src.read_at
         for p in planned:
+            if p["kind"] == "alias":
+                continue  # zero-copy: aliases reuse their target's payload
             gap = p["offset"] - out.tell()
             if gap < 0:
                 raise AssertionError(f"overlapping payload at {p['name']!r}")
@@ -1282,6 +1673,7 @@ def _repack_archive_streaming(
         "entries": new_count,
         "source_entries": src.count,
         "added": len(additions),
+        "aliases": len(aliases),
         "replaced": len(replacements),
         "was_hash_sorted": was_hash_sorted,
         "header_updates": {
@@ -1304,13 +1696,15 @@ def _verify_streamed_added_archive(
     replacements: Dict[int, object],
     label: str = "",
     sample_untouched: int = 8,
+    aliases: Sequence[AliasEntry] = (),
 ) -> dict:
     """Verify output of ``_repack_archive_streaming`` (bytes or path values)."""
     replacements = replacements or {}
     additions = list(additions or [])
+    aliases = list(aliases or [])
     out_arc = bgfa.BGFAArchive(bgfa.SliceSource(out_path))
     try:
-        expected_count = src.count + len(additions)
+        expected_count = src.count + len(additions) + len(aliases)
         expected_toc = len(src.prelude) + expected_count * src.stride
         expected_header = bytearray(src.header_raw)
         struct.pack_into("<I", expected_header, 0x0C, expected_count)
@@ -1377,6 +1771,50 @@ def _verify_streamed_added_archive(
                 raise AssertionError(
                     f"{label}: added entry {add.name!r} payload mismatch")
             added_checked += 1
+
+        aliases_checked = 0
+        for alias in aliases:
+            if not isinstance(alias, AliasEntry):
+                raise AssertionError(
+                    f"{label}: non-AliasEntry in alias verification list")
+            e_out = out_by_name.get(alias.name.upper())
+            if e_out is None:
+                raise AssertionError(
+                    f"{label}: alias entry {alias.name!r} missing from output")
+            if e_out.name != alias.name:
+                raise AssertionError(
+                    f"{label}: alias entry name mismatch {e_out.name!r} != "
+                    f"{alias.name!r}")
+            if e_out.hash8 != struct.pack("<Q", fnv1a64(alias.name)):
+                raise AssertionError(
+                    f"{label}: alias entry {alias.name!r} hash mismatch")
+            enc = alias.name.encode("latin-1")
+            exp_name_raw = enc + b"\x00" * (src.cfg.name_size - len(enc))
+            if e_out.name_raw != exp_name_raw:
+                raise AssertionError(
+                    f"{label}: alias entry {alias.name!r} name_raw mismatch")
+            tgt = out_by_name.get(alias.target_name.upper())
+            if tgt is None:
+                raise AssertionError(
+                    f"{label}: alias {alias.name!r} target "
+                    f"{alias.target_name!r} missing from output")
+            if (e_out.offset, e_out.zsize, e_out.delta,
+                    e_out.flag, e_out.type_index) != (
+                    tgt.offset, tgt.zsize, tgt.delta,
+                    tgt.flag, tgt.type_index):
+                raise AssertionError(
+                    f"{label}: alias {alias.name!r} does not reuse target "
+                    f"{tgt.name!r} (offset/zsize/delta/flag/type mismatch)")
+            if out_arc.read_entry(e_out, verify=True) != out_arc.read_entry(
+                    tgt, verify=True):
+                raise AssertionError(
+                    f"{label}: alias {alias.name!r} payload differs from "
+                    f"target {tgt.name!r}")
+            aliases_checked += 1
+        if aliases_checked != len(aliases):
+            raise AssertionError(
+                f"{label}: verified {aliases_checked} aliases, expected "
+                f"{len(aliases)}")
 
         replaced_checked = 0
         for e_src in src.entries:
@@ -1478,6 +1916,7 @@ def _verify_streamed_added_archive(
             "hash_sort_preserved": (not was_hash_sorted) or
                                    (out_hashes == sorted(out_hashes)),
             "added_checked": added_checked,
+            "aliases_checked": aliases_checked,
             "replaced_checked": replaced_checked,
             "raw_entries_checked": raw_checked,
             "decompressed_sample_checked": dec_checked,
@@ -1487,13 +1926,15 @@ def _verify_streamed_added_archive(
 
 
 def _patch_track_archives(
-    fe_arc: bgfa.BGFAArchive, repack_root: str
+    fe_arc: bgfa.BGFAArchive, repack_root: str, patch_edb: bool = True
 ) -> Tuple[Dict[int, str], dict]:
     """Patch Sprint .GAL/.EDB entries inside every nested track .AST.
 
     Track archives are stored raw in qkl_fe2ig.ast, so each affected track is
     read once, patched in memory, written to a work file, and referenced as a
-    streamed path replacement by the qkl_fe2ig repacker.
+    streamed path replacement by the qkl_fe2ig repacker.  With
+    ``patch_edb=False`` (the safe 37-track clutch workaround) only .GAL
+    entries are tagged and nested .EDBs stay byte-identical to vanilla.
     """
     track_dir = os.path.join(repack_root, "tracks")
     os.makedirs(track_dir, exist_ok=True)
@@ -1522,7 +1963,7 @@ def _patch_track_archives(
                     track_repls[te.index] = new_data
                     gals.append(te.name)
                     gal_patched += 1
-            elif tlow.endswith(".edb"):
+            elif tlow.endswith(".edb") and patch_edb:
                 data = tarc.read_entry(te, verify=True)
                 new_data, n = _patch_edb_sprint(data, f"{e.name}!{te.name}")
                 if n:
@@ -1545,6 +1986,7 @@ def _patch_track_archives(
         "tracks_repacked": tracks_repacked,
         "gal_patched": gal_patched,
         "edb_patched": edb_patched,
+        "patch_edb_requested": bool(patch_edb),
         "patched_tracks": patched_tracks,
     }
 
@@ -1926,7 +2368,7 @@ def generate_car_assets(spec: CarSpec, car: car_reader.CupCar,
             ("MAPNUMBER", templates["mapnumber"], mapnumber)):
         check_xpr_mips(data, f"{spec.car_file} {label}", tmpl)
 
-    veh = make_veh(templates["veh"], spec)
+    veh = make_veh(templates["veh"], spec, car)
     alt = make_alt(templates["alt"], spec)
 
     # save previews for inspection (work dir only)
@@ -1970,11 +2412,13 @@ def verify_pistoncup_output(out_dir: str, specs: Sequence[CarSpec],
                             expected_mapnum_count: Optional[int] = None,
                             sorted_flags: Optional[Dict[str, bool]] = None,
                             source_dir: Optional[str] = None,
-                            race_fix_expected: Optional[dict] = None) -> dict:
+                            race_fix_expected: Optional[dict] = None,
+                            superspeedway_workaround: bool = True) -> dict:
     """Re-open the built output folder and verify every archive + asset."""
     report: dict = {"checks": [], "archives": {}}
     sorted_flags = sorted_flags or {}
     race_fix_expected = race_fix_expected or {}
+    sprint_edb_stems: List[str] = []
 
     def check(name: str, cond: bool, detail: str = "") -> None:
         report["checks"].append({"name": name, "ok": bool(cond), "detail": detail})
@@ -2031,6 +2475,7 @@ def verify_pistoncup_output(out_dir: str, specs: Sequence[CarSpec],
                   hs == sorted(hs) or not sorted_flags.get(nm, False))
             check(f"{nm}_unique_hashes", len(set(hs)) == len(hs))
 
+        speedway_values = set()
         for spec in specs:
             ve, = [car_to_n09.find_entry_ci(veh_arc, spec.veh_name)]
             check(f"veh_present:{spec.veh_name}", ve is not None)
@@ -2045,6 +2490,28 @@ def verify_pistoncup_output(out_dir: str, specs: Sequence[CarSpec],
                   f"HDVehicle={SERIES_HDV}" in veh_txt)
             check(f"veh_map:{spec.mfr}/{spec.folder}",
                   f"MapNumberGraphic={spec.map_graphic}" in veh_txt)
+            missing_rating_lines = [
+                k for k in VEH_STAT_KEYS
+                if len(re.findall(
+                    r"(?m)^" + re.escape(k) + r"=", veh_txt)) != 1]
+            check(f"veh_rating_fields:{spec.mfr}/{spec.folder}",
+                  not missing_rating_lines,
+                  f"missing/duplicate={missing_rating_lines}")
+            m_sw = re.search(r"(?m)^SpeedSpeedway=([0-9]+(?:\.[0-9]+)?)$",
+                             veh_txt)
+            if m_sw:
+                speedway_values.add(m_sw.group(1))
+            if spec.car_file.lower() == "mcq.cup.car":
+                check("veh_rating_mcqueen_chase",
+                      "\r\nChaseRating=95\r\n" in veh_txt)
+                check("veh_rating_mcqueen_speedway",
+                      "\r\nSpeedSpeedway=98.35\r\n" in veh_txt)
+            elif spec.car_file.lower() == "king.cup.car":
+                check("veh_rating_king_courtesy",
+                      "\r\nCourtesy=99.0\r\n" in veh_txt)
+            elif spec.car_file.lower() == "hicks.cup.car":
+                check("veh_rating_hicks_aggression",
+                      "\r\nAggression=95.0\r\n" in veh_txt)
             check(f"alt_present:{spec.alt_name}",
                   car_to_n09.find_entry_ci(veh_arc, spec.alt_name) is not None)
             check(f"sw_photo:{spec.driverphoto_name}",
@@ -2070,6 +2537,9 @@ def verify_pistoncup_output(out_dir: str, specs: Sequence[CarSpec],
                 else:
                     ok, mae = xpr_mips_acceptable(data)
                     check(f"xpr_mips:{nm}", ok, f"max_mae={mae:.2f}")
+        if len(specs) >= 40:
+            check("veh_rating_distinct_speedway", len(speedway_values) >= 30,
+                  f"{len(speedway_values)} distinct")
         # pacecar
         pe = car_to_n09.find_entry_ci(veh_arc, r"PISTONCUP\PACECAR\PACECAR.VEH")
         check("pacecar_veh_present", pe is not None)
@@ -2082,6 +2552,136 @@ def verify_pistoncup_output(out_dir: str, specs: Sequence[CarSpec],
             check(f"sw_series_art:{nm}", e is not None)
             ok, mae = xpr_mips_acceptable(sw_arc.read_entry(e, verify=True))
             check(f"sw_series_art_mips:{nm}", ok, f"max_mae={mae:.2f}")
+
+        if superspeedway_workaround:
+            all_edb = [e for e in boot.entries
+                       if e.name.lower().endswith(".edb")]
+            check("boot_edb_total_123_le_128",
+                  len(all_edb) == 123 and len(all_edb) <= 128,
+                  f"total={len(all_edb)}")
+            out_boot_by_name = {e.name.upper(): e for e in boot.entries}
+            orig_raw_by_stem: Dict[str, bytes] = {}
+            src_boot = None
+            if source_dir is not None:
+                src_boot = bgfa.BGFAArchive(bgfa.SliceSource(
+                    car_to_n09._find_case_insensitive_file(
+                        source_dir, "qkl_boot.ast")))
+            try:
+                if src_boot is not None:
+                    mismatches: List[str] = []
+                    src_sprint: List[str] = []
+                    for e_src in src_boot.entries:
+                        if not e_src.name.lower().endswith(".edb"):
+                            continue
+                        raw_src = src_boot.read_entry(e_src, verify=True)
+                        if b"Filter Properties = Sprint" not in raw_src:
+                            continue
+                        src_sprint.append(e_src.name)
+                        stem = e_src.name.rsplit(".", 1)[0]
+                        orig_raw_by_stem[stem.upper()] = raw_src
+                        e_out = out_boot_by_name.get(e_src.name.upper())
+                        if e_out is None:
+                            mismatches.append(f"{e_src.name}:missing")
+                            continue
+                        raw_out = boot.read_entry(e_out, verify=True)
+                        same_meta = (
+                            e_out.name == e_src.name and
+                            e_out.flag == e_src.flag and
+                            e_out.type_index == e_src.type_index and
+                            e_out.hash8 == e_src.hash8 and
+                            e_out.name_raw == e_src.name_raw and
+                            e_out.zsize == e_src.zsize and
+                            e_out.delta == e_src.delta)
+                        if not (
+                                same_meta and raw_out == raw_src and
+                                b"Filter Properties = Sprint" in raw_out and
+                                b"Filter Properties = Sprint, PistonCup"
+                                not in raw_out and
+                                b"Filter Properties = PistonCup" not in raw_out):
+                            mismatches.append(e_src.name)
+                    check("boot_vanilla_sprint_edbs_byte_identical",
+                          len(src_sprint) == 37 and not mismatches,
+                          f"src={len(src_sprint)} mismatches={mismatches[:5]}")
+                    sprint_edb_stems = sorted(
+                        n.rsplit(".", 1)[0] for n in src_sprint)
+                else:
+                    derived: List[str] = []
+                    for e in all_edb:
+                        if e.name.upper().startswith(PC_EDB_PREFIX):
+                            continue
+                        raw = boot.read_entry(e, verify=True)
+                        if b"Filter Properties = Sprint\r\n" in raw:
+                            stem = e.name.rsplit(".", 1)[0]
+                            derived.append(stem)
+                            orig_raw_by_stem[stem.upper()] = raw
+                    sprint_edb_stems = sorted(derived)
+                    check("boot_vanilla_sprint_edbs_count",
+                          len(sprint_edb_stems) == 37,
+                          f"{len(sprint_edb_stems)}")
+
+                pc_missing: List[str] = []
+                header_ok = True
+                filter_ok = True
+                tt_ok = True
+                ttypeid_ok = True
+                plate_ok = True
+                plate_seen: List[str] = []
+                for stem in sprint_edb_stems:
+                    pc_name = f"{PC_EDB_PREFIX}{stem}.EDB"
+                    e_pc = out_boot_by_name.get(pc_name.upper())
+                    if e_pc is None or e_pc.name != pc_name:
+                        pc_missing.append(pc_name)
+                        continue
+                    data = boot.read_entry(e_pc, verify=True)
+                    first_line = b""
+                    for ln in data.splitlines():
+                        s = ln.strip()
+                        if not s or s.startswith(b";") or s.startswith(b"//"):
+                            continue
+                        first_line = s
+                        break
+                    if (first_line.lower() !=
+                            pc_name.rsplit(".", 1)[0].lower().encode("latin-1")):
+                        header_ok = False
+                    if (data.count(b"Filter Properties = PistonCup") != 1 or
+                            b"Filter Properties = Sprint" in data):
+                        filter_ok = False
+                    tts = re.findall(
+                        rb"(?im)^[ \t]*Track Type = ([^\r\n]+)", data)
+                    if len(tts) != 1 or tts[0].strip() != b"Superspeedway":
+                        tt_ok = False
+                    orig = orig_raw_by_stem.get(stem.upper())
+                    if orig is not None:
+                        ot = re.search(
+                            rb"(?im)^[ \t]*TrackTypeID[ \t]*=.*$", orig)
+                        nt = re.search(
+                            rb"(?im)^[ \t]*TrackTypeID[ \t]*=.*$", data)
+                        if (ot is None or nt is None or
+                                ot.group(0).strip() != nt.group(0).strip()):
+                            ttypeid_ok = False
+                    if stem.upper() in PLATE_EVENT_STEMS:
+                        plate_seen.append(stem.upper())
+                        if (not EDB_PISTONCUP_BLOCK_RE.search(data) or
+                                EDB_SPRINT_BLOCK_RE.search(data) or
+                                b"RestrictorPlate = true" not in data):
+                            plate_ok = False
+                check("boot_pc_edbs_present_37",
+                      not pc_missing and len(sprint_edb_stems) == 37,
+                      f"missing={pc_missing[:5]}")
+                check("boot_pc_edbs_header_renamed", header_ok)
+                check("boot_pc_edbs_filter_pistoncup", filter_ok)
+                check("boot_pc_edbs_superspeedway", tt_ok)
+                check("boot_pc_edbs_tracktypeid_preserved", ttypeid_ok,
+                      f"orig_available={bool(orig_raw_by_stem)}")
+                check("boot_pc_edbs_4_plate_blocks",
+                      plate_ok and set(plate_seen) == PLATE_EVENT_STEMS,
+                      f"seen={sorted(plate_seen)}")
+                check("boot_michigan_pc_edb_present",
+                      "3MPERFORMANCE400" in sprint_edb_stems and
+                      "PC_3MPERFORMANCE400.EDB" in out_boot_by_name)
+            finally:
+                if src_boot is not None:
+                    src_boot.close()
         report["archives"]["qkl_boot.ast"] = {"entries": boot.count}
         report["archives"]["vehicles.ast"] = {"entries": veh_arc.count}
         report["archives"]["swappables.ast"] = {"entries": sw_arc.count}
@@ -2372,11 +2972,17 @@ def verify_pistoncup_output(out_dir: str, specs: Sequence[CarSpec],
         track_gal_unpatched = 0
         track_edb_patched = 0
         track_edb_unpatched = 0
+        track_gal_patched_by_ast: Dict[str, int] = {}
         michigan_ok = False
         fe_out_path = os.path.join(out_dir, "qkl_fe2ig.ast")
+        fe_out_by_name = {e.name.upper(): e for e in fe.entries}
+        alias_entry_names = (
+            {f"{PC_EDB_PREFIX}{s}.AST".lower() for s in sprint_edb_stems}
+            if superspeedway_workaround else set())
         for te_outer in fe.entries:
             low = te_outer.name.lower()
-            if not low.endswith(".ast") or low in NON_TRACK_ROOT_ASTS:
+            if (not low.endswith(".ast") or low in NON_TRACK_ROOT_ASTS or
+                    low in alias_entry_names):
                 continue
             track_total += 1
             tsrc = bgfa.SliceSource(
@@ -2389,6 +2995,8 @@ def verify_pistoncup_output(out_dir: str, specs: Sequence[CarSpec],
                         d = tarc.read_entry(te, verify=True)
                         if GAL_SPRINT_PATCHED in d:
                             track_gal_patched += 1
+                            track_gal_patched_by_ast[low] = (
+                                track_gal_patched_by_ast.get(low, 0) + 1)
                         elif b'Classes="AND: Sprint"' in d:
                             track_gal_unpatched += 1
                         if (low == "3mperformance400.ast" and
@@ -2420,11 +3028,88 @@ def verify_pistoncup_output(out_dir: str, specs: Sequence[CarSpec],
         if exp_edb is not None:
             check("tracks_edb_patched_count", track_edb_patched == exp_edb,
                   f"{track_edb_patched} != {exp_edb}")
-        check("tracks_edb_no_unpatched_sprint", track_edb_unpatched == 0,
-              f"{track_edb_unpatched}")
+        if superspeedway_workaround:
+            check("tracks_edb_untouched_vanilla",
+                  track_edb_patched == 0 and track_edb_unpatched == 37,
+                  f"patched={track_edb_patched} "
+                  f"unpatched={track_edb_unpatched}")
+        else:
+            check("tracks_edb_no_unpatched_sprint", track_edb_unpatched == 0,
+                  f"{track_edb_unpatched}")
         check("tracks_michigan_gal_patched", michigan_ok)
 
-        report["archives"]["qkl_fe2ig.ast"] = {"entries": fe.count}
+        if superspeedway_workaround:
+            check("fe_pc_alias_source_stems_37",
+                  len(sprint_edb_stems) == 37,
+                  f"{len(sprint_edb_stems)}")
+            alias_missing: List[str] = []
+            alias_field_mismatch: List[str] = []
+            alias_gal_fail: List[str] = []
+            for stem in sprint_edb_stems:
+                alias_name = f"{PC_EDB_PREFIX}{stem}.AST"
+                target_lower = f"{stem}.AST".lower()
+                alias_e = fe_out_by_name.get(alias_name.upper())
+                target_e = fe_out_by_name.get(target_lower.upper())
+                if (alias_e is None or alias_e.name != alias_name or
+                        target_e is None):
+                    alias_missing.append(alias_name)
+                    continue
+                if (alias_e.hash8 !=
+                        struct.pack("<Q", fnv1a64(alias_e.name))):
+                    alias_field_mismatch.append(f"{alias_name}:hash")
+                if (alias_e.offset, alias_e.zsize, alias_e.delta) != (
+                        target_e.offset, target_e.zsize, target_e.delta):
+                    alias_field_mismatch.append(f"{alias_name}:offset")
+                if (alias_e.flag, alias_e.type_index) != (
+                        target_e.flag, target_e.type_index):
+                    alias_field_mismatch.append(f"{alias_name}:meta")
+                if track_gal_patched_by_ast.get(target_lower, 0) < 1:
+                    alias_gal_fail.append(alias_name)
+            check("fe_pc_ast_aliases_present_37",
+                  not alias_missing and len(sprint_edb_stems) == 37,
+                  f"missing={alias_missing[:5]}")
+            check("fe_pc_ast_aliases_reuse_target_payload",
+                  not alias_field_mismatch,
+                  f"mismatches={alias_field_mismatch[:5]}")
+            check("fe_pc_ast_aliases_contain_patched_gal",
+                  not alias_gal_fail,
+                  f"fail={alias_gal_fail[:5]}")
+            # Explicit Michigan alias check reading through PC_3MPERFORMANCE400.AST.
+            mi_alias_name = "PC_3MPERFORMANCE400.AST"
+            mi_alias = fe_out_by_name.get(mi_alias_name.upper())
+            mi_target = fe_out_by_name.get("3MPERFORMANCE400.AST")
+            mi_alias_ok = False
+            if (mi_alias is not None and mi_target is not None and
+                    (mi_alias.offset, mi_alias.zsize, mi_alias.delta) ==
+                    (mi_target.offset, mi_target.zsize, mi_target.delta)):
+                mi_arc = bgfa.BGFAArchive(bgfa.SliceSource(
+                    fe_out_path, base=mi_alias.offset, size=mi_alias.zsize))
+                try:
+                    mi_gal = car_to_n09.find_entry_ci(mi_arc, "michigan.gal")
+                    if mi_gal is not None:
+                        d = mi_arc.read_entry(mi_gal, verify=True)
+                        mi_alias_ok = (
+                            GAL_SPRINT_PATCHED in d and
+                            b'Classes="AND: Sprint"' not in d and
+                            b'FileAi="Sprint - Mic - AI.svm' in d)
+                finally:
+                    mi_arc.close()
+            check("fe_pc_michigan_alias_gal_patched", mi_alias_ok)
+            if source_dir is not None:
+                src_fe_size = os.path.getsize(
+                    car_to_n09._find_case_insensitive_file(
+                        source_dir, "qkl_fe2ig.ast"))
+                out_fe_size = os.path.getsize(fe_out_path)
+                check("qkl_fe2ig_alias_zero_copy_size",
+                      src_fe_size <= out_fe_size <
+                      src_fe_size + 256 * 1024 * 1024,
+                      f"out={out_fe_size} src={src_fe_size} "
+                      f"delta={out_fe_size - src_fe_size}")
+
+        report["archives"]["qkl_fe2ig.ast"] = {
+            "entries": fe.count,
+            "size": os.path.getsize(fe_out_path),
+        }
         report["archives"]["paint.ast"] = {"entries": paint_arc.count}
         report["archives"]["SPRINT.AST"] = {"entries": sp_arc.count}
         report["archives"]["MAPNUMBERS.AST"] = {"entries": mn_arc.count}
@@ -2446,7 +3131,8 @@ def _xex_sha256() -> str:
 # Main build
 # ---------------------------------------------------------------------------
 def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
-                           work_dir: Optional[str], preset: str = "trio") -> dict:
+                           work_dir: Optional[str], preset: str = "trio",
+                           superspeedway_workaround: bool = True) -> dict:
     if preset not in ("trio", "full"):
         raise ValueError(f"--preset must be trio or full, got {preset!r}")
     t_start = time.time()
@@ -2468,6 +3154,7 @@ def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
     report: dict = {
         "tool": "build_pistoncup_series.py",
         "preset": preset,
+        "superspeedway_workaround": bool(superspeedway_workaround),
         "source_dir": source_dir,
         "out_dir": out_dir,
         "work_dir": work_dir,
@@ -2730,7 +3417,8 @@ def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
         # ---- 7. Race-load fixes (P0/P1) ----
         print("[7/10] building race-load fix archives ...")
         # 7a. qkl_fe2ig.ast nested archives: tracks, pit manager, overlays
-        track_repls, track_info = _patch_track_archives(fe_arc, repack_dir)
+        track_repls, track_info = _patch_track_archives(
+            fe_arc, repack_dir, patch_edb=not superspeedway_workaround)
         print(f"    patched track .GAL={track_info['gal_patched']} "
               f".EDB={track_info['edb_patched']} across "
               f"{track_info['tracks_repacked']}/{track_info['tracks_total']} "
@@ -2832,25 +3520,81 @@ def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
         # EDB race events are filtered by the SRS/GDB "Series Filter Properties"
         # (AND: PistonCup) in sub_822A9120.  Stock EDBs only list Sprint/
         # Nationwide/Craftsman, so AND: PistonCup matches 0 events and
-        # sub_822A9120 dereferences NULL+4 at startup.  Extend all Sprint .EDB
-        # events to also advertise PistonCup (substring match; Sprint still
-        # matches and event TrackID/EventID pairs stay unique).
-        edb_patched = 0
-        for e in boot_arc.entries:
-            if not e.name.lower().endswith(".edb"):
-                continue
-            raw = boot_arc.read_entry(e, verify=True)
-            if b"Filter Properties = Sprint" not in raw:
-                continue
-            if raw.count(b"Filter Properties = Sprint") != 1:
-                raise BuildError(f"{e.name}: ambiguous Filter Properties line")
-            boot_repls[e.index] = raw.replace(
-                b"Filter Properties = Sprint",
-                b"Filter Properties = Sprint, PistonCup")
-            edb_patched += 1
-        if edb_patched == 0:
-            raise BuildError("no Sprint .EDB entries found to tag for PistonCup")
-        print(f"    tagged {edb_patched} Sprint .EDB race events for PistonCup")
+        # sub_822A9120 dereferences NULL+4 at startup.
+        #
+        # Default (superspeedway_workaround=True): leave all 37 vanilla Sprint
+        # .EDBs 100% byte-identical and add 37 PistonCup-only PC_<EVENT>.EDB
+        # clones (Filter=PistonCup, Track Type=Superspeedway -> valid 7-entry
+        # clutch table index 3 = 0.96) + zero-copy PC_<EVENT>.AST aliases in
+        # qkl_fe2ig.ast.  With --no-superspeedway-workaround keep the old
+        # shared-EDB behavior (tag Sprint EDBs with ", PistonCup").
+        fe_aliases: List[AliasEntry] = []
+        if superspeedway_workaround:
+            fe_by_lower = {e.name.lower(): e.name for e in fe_arc.entries}
+            pc_edb_count = 0
+            pc_plate_seen: List[str] = []
+            for e in boot_arc.entries:
+                if not e.name.lower().endswith(".edb"):
+                    continue
+                raw = boot_arc.read_entry(e, verify=True)
+                if b"Filter Properties = Sprint" not in raw:
+                    continue
+                new_name, new_data, had_plate_block = _build_pc_edb(
+                    e.name, raw, boot_arc.cfg.name_size)
+                boot_adds.append(Addition(new_name, new_data, e.name))
+                pc_edb_count += 1
+                stem = e.name.rsplit(".", 1)[0]
+                if had_plate_block:
+                    pc_plate_seen.append(stem.upper())
+                target_name = fe_by_lower.get(stem.lower() + ".ast")
+                if target_name is None:
+                    raise BuildError(
+                        f"{e.name}: matching track AST {stem}.AST not found "
+                        f"in qkl_fe2ig.ast")
+                alias_name = f"{PC_EDB_PREFIX}{stem}.AST"
+                if len(alias_name.encode("latin-1")) >= fe_arc.cfg.name_size:
+                    raise BuildError(
+                        f"alias name {alias_name!r} too long for qkl_fe2ig "
+                        f"name field")
+                fe_aliases.append(AliasEntry(alias_name, target_name))
+            if pc_edb_count != 37:
+                raise BuildError(
+                    f"expected 37 vanilla Sprint .EDBs, found {pc_edb_count}")
+            if set(pc_plate_seen) != PLATE_EVENT_STEMS:
+                raise BuildError(
+                    f"expected plate Sprint blocks {sorted(PLATE_EVENT_STEMS)}, "
+                    f"found {sorted(pc_plate_seen)}")
+            if len(fe_aliases) != 37:
+                raise BuildError(
+                    f"expected 37 PC_*.AST aliases, built {len(fe_aliases)}")
+            all_edb_total = sum(
+                1 for e in boot_arc.entries
+                if e.name.lower().endswith(".edb")) + pc_edb_count
+            if all_edb_total != 123 or all_edb_total > 128:
+                raise BuildError(
+                    f"qkl_boot EDB scan table has {all_edb_total} entries "
+                    f"(expected 123 <= 128)")
+            print(f"    built {pc_edb_count} PC_*.EDB clones "
+                  f"(4 plate blocks: {', '.join(sorted(pc_plate_seen))}) + "
+                  f"{len(fe_aliases)} zero-copy PC_*.AST aliases; "
+                  f"vanilla Sprint .EDBs untouched; total .EDBs={all_edb_total}")
+        else:
+            edb_patched = 0
+            for e in boot_arc.entries:
+                if not e.name.lower().endswith(".edb"):
+                    continue
+                raw = boot_arc.read_entry(e, verify=True)
+                if b"Filter Properties = Sprint" not in raw:
+                    continue
+                if raw.count(b"Filter Properties = Sprint") != 1:
+                    raise BuildError(f"{e.name}: ambiguous Filter Properties line")
+                boot_repls[e.index] = raw.replace(
+                    b"Filter Properties = Sprint",
+                    b"Filter Properties = Sprint, PistonCup")
+                edb_patched += 1
+            if edb_patched == 0:
+                raise BuildError("no Sprint .EDB entries found to tag for PistonCup")
+            print(f"    tagged {edb_patched} Sprint .EDB race events for PistonCup")
         boot_out = os.path.join(repack_dir, "qkl_boot.ast")
         boot_rep = repack_archive_with_additions(
             boot_arc, boot_repls, boot_adds, boot_out, label="qkl_boot.ast")
@@ -2895,12 +3639,14 @@ def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
         fe_repls.update(ov_root_repls)
         fe_tmp = os.path.join(out_dir, "qkl_fe2ig.ast.tmp")
         fe_rep = _repack_archive_streaming(
-            fe_arc, fe_repls, fe_adds, fe_tmp, label="qkl_fe2ig.ast")
+            fe_arc, fe_repls, fe_adds, fe_tmp, label="qkl_fe2ig.ast",
+            aliases=fe_aliases)
         fe_ver = _verify_streamed_added_archive(
             fe_arc, fe_tmp, fe_adds, fe_repls, label="qkl_fe2ig.ast",
-            sample_untouched=8)
+            sample_untouched=8, aliases=fe_aliases)
         fe_rep.update(fe_ver)
         fe_rep["added_names"] = [a.name for a in fe_adds]
+        fe_rep["alias_names"] = [a.name for a in fe_aliases]
         fe_final = os.path.join(out_dir, "qkl_fe2ig.ast")
         os.replace(fe_tmp, fe_final)
         fe_rep["path"] = fe_final
@@ -2952,7 +3698,7 @@ def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
         final = verify_pistoncup_output(
             out_dir, specs, body_infos, assets_by_car,
             expected_boot_count=boot_arc.count + len(boot_adds),
-            expected_fe_count=fe_arc.count + len(fe_adds),
+            expected_fe_count=fe_arc.count + len(fe_adds) + len(fe_aliases),
             expected_veh_count=veh_arc.count + len(veh_adds),
             expected_sw_count=sw_arc.count + len(sw_adds),
             expected_sprint_ast_count=sprint_arc.count + len(use_sprint_adds),
@@ -2961,6 +3707,7 @@ def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
             sorted_flags=sorted_flags,
             source_dir=source_dir,
             race_fix_expected=race_fix_expected,
+            superspeedway_workaround=superspeedway_workaround,
         )
         report["steps"]["final_verification"] = {
             "ok": final["ok"],
@@ -3004,6 +3751,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--preset", choices=["trio", "full"], default="trio",
                     help="trio = McQueen #95 + King #43 + Hicks #86 (default); "
                          "full = all 43 active Cars.lst racers / 10 bodies")
+    ap.add_argument("--no-superspeedway-workaround", dest="superspeedway_workaround",
+                    action="store_false", default=True,
+                    help="disable the PC_<EVENT>.EDB/AST zero-copy 37-track "
+                         "clutch workaround (use once NOBK patches 0x8233775c)")
     args = ap.parse_args(argv)
     try:
         build_pistoncup_series(
@@ -3012,6 +3763,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             out_dir=args.out_dir,
             work_dir=args.work_dir,
             preset=args.preset,
+            superspeedway_workaround=args.superspeedway_workaround,
         )
         return 0
     except Exception as exc:
