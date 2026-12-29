@@ -1728,6 +1728,28 @@ def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
             veh_entry.index: small_outputs["vehicles.ast"],
             sw_entry.index: small_outputs["swappables.ast"],
         }
+        # EDB race events are filtered by the SRS/GDB "Series Filter Properties"
+        # (AND: PistonCup) in sub_822A9120.  Stock EDBs only list Sprint/
+        # Nationwide/Craftsman, so AND: PistonCup matches 0 events and
+        # sub_822A9120 dereferences NULL+4 at startup.  Extend all Sprint .EDB
+        # events to also advertise PistonCup (substring match; Sprint still
+        # matches and event TrackID/EventID pairs stay unique).
+        edb_patched = 0
+        for e in boot_arc.entries:
+            if not e.name.lower().endswith(".edb"):
+                continue
+            raw = boot_arc.read_entry(e, verify=True)
+            if b"Filter Properties = Sprint" not in raw:
+                continue
+            if raw.count(b"Filter Properties = Sprint") != 1:
+                raise BuildError(f"{e.name}: ambiguous Filter Properties line")
+            boot_repls[e.index] = raw.replace(
+                b"Filter Properties = Sprint",
+                b"Filter Properties = Sprint, PistonCup")
+            edb_patched += 1
+        if edb_patched == 0:
+            raise BuildError("no Sprint .EDB entries found to tag for PistonCup")
+        print(f"    tagged {edb_patched} Sprint .EDB race events for PistonCup")
         boot_out = os.path.join(repack_dir, "qkl_boot.ast")
         boot_rep = repack_archive_with_additions(
             boot_arc, boot_repls, boot_adds, boot_out, label="qkl_boot.ast")
