@@ -136,7 +136,7 @@ builds paths from the vehicle key (`0x82235c20`) / series folder:
 offset table (4-byte offset, 64 GiB limit), so the 471 added `pistoncup\*`
 entries fit with massive headroom (max offset `0x8C890DA0`).
 
-### 1.6 `qkl_misc.ast` (4,474 entries; left untouched / copied unchanged)
+### 1.6 `qkl_misc.ast` (4,474 entries; repacked for race-load fixes, §4)
 
 * `Career_Sprint.gdb`, `Career_Sprint_Standard.gdb`, `SeasonMode_Sprint.gdb`,
   `SeasonMode_Sprint_Chase.gdb`, `SeasonMode_Sprint_Preset{1,2,3}.gdb`
@@ -148,6 +148,9 @@ entries fit with massive headroom (max offset `0x8C890DA0`).
   paths in the RSF `TEXT` chunk) by basename into this shared pool, so cloned
   `pistoncup\pit_crew\models\*.rsf` / `pistoncup\props\models\*.rsf` work
   byte-identically without duplicating qkl_misc.
+* Race-load fixes repack `qkl_misc.ast` to tag `Daytona.gal` with
+  `Classes="AND: Sprint, PistonCup"` and clone
+  `VTV_Draft_PistonCup_TRAN.xpr`; all other entries stay unchanged.
 
 ### 1.7 Pacecar
 
@@ -306,7 +309,8 @@ python tools/convert/build_pistoncup_series.py \
 | `qkl_boot.ast` | 4286 -> 4315 | +29 / 2 | 187,734,197 B | `0xB309760` / `0xFFFFFF0` (69.9%) | header count/toc_size, all added payloads exact, 8 raw untouched samples + decompressed sample, original TOC order preserved |
 | `qkl_fe2ig.ast` | 1502 -> 1973 | +471 / 1 | 2,358,005,712 B | `0x8C890DA0` / `0xFFFFFFFF0` (3.4%) | header count/toc_size, all added payloads exact, 8 raw untouched samples + decompressed sample, original TOC order preserved |
 
-Final output verification: **150/150 checks passed**:
+Final output verification: **150/150 checks passed** (initial build; after the
+race-load fixes the trio build passes **212/212** — see §4):
 * `PISTONCUP.SRS` fields exact; all 7 GDBs present; `PISTONCUP` vehicles/alt/pacecar present with exact fields; all swappable driver assets + series art decode.
 * All 3 exterior RSFs: magic, 16-byte alignment, SHA match, `rsf.RSFFile`
   parses 161 meshes; generation checks **321/321 each**.
@@ -346,7 +350,59 @@ python tools/convert/build_pistoncup_series.py \
 
 ---
 
-## 4. Caveats / Future Hooks
+## 4. Race-Load Crash Fixes (P0/P1)
+
+Starting a race in the 4th series originally crashed in `sub_82373EA8` with
+`read of guest 0x0000004C`.  `sub_82373EA8` resolves a track's `.GAL` entry
+through `sub_82373728` and assumes the returned `AutoLoadEntry*` is non-NULL
+(`lwz r4, 0x4C(r24)`).  Vanilla `.GAL` files only contain `Craftsman`,
+`Nationwide` and `Sprint` entries (`Classes="AND: Sprint"`), so the
+`AND: PistonCup` filter matches nothing, `sub_82373728` returns `NULL`, and the
+game dereferences `NULL + 0x4C`.  The builder now applies four fixes:
+
+1. **Track `.GAL`/`.EDB` + `qkl_misc!Daytona.gal`**: all 83 nested Sprint `.GAL`
+   AutoLoadEntries inside the 87 nested track `.AST`s are tagged
+   `Classes="AND: Sprint, PistonCup"` (the 4 non-Sprint Craftsman/Nationwide
+   `.GAL`s and all `FileAi`/`FilePlayer*` lines, including vanilla's missing
+   closing quotes, are left byte-identical), and all 37 nested Sprint `.EDB`
+   events become `Filter Properties = Sprint, PistonCup`.  `qkl_misc.ast` is
+   repacked (not linked) so `Daytona.gal` gets the same
+   `Classes="AND: Sprint, PistonCup"` tag and `VTV_Draft_PistonCup_TRAN.xpr`
+   is cloned in; every other `qkl_misc` entry is preserved.
+2. **`qkl_fe2ig.ast!pitmanager.ast`** (13 -> 16 entries, hash-sorted):
+   `PIT_PISTONCUP.AST` (cloned from `PIT_SPRINT.AST`, 100 entries, every
+   inner `SPRINT\` prefix and all 79 `.SCR` payloads rewritten to
+   `PISTONCUP\`), `PITANIM_PISTONCUP_RS.AST` (332 entries, cloned from
+   `PITANIM_SPRINT_RS.AST`) and `PITANIM_PISTONCUP_LS.AST` (294 entries,
+   cloned from `PITANIM_SPRINT_LS.AST`) are added with recomputed FNV-1a-64
+   hashes and hash-sorted TOCs.
+3. **Physics + pit-stop references** (`qkl_fe2ig.ast`): cloned
+   `pistoncup\pistoncup.hdv` changes `PhysicalModelFile=Sprint.pm` ->
+   `PhysicalModelFile=PistonCup.pm`, and all cloned
+   `pistoncup\pit_stops\*.scr` scripts rewrite `Sprint\` -> `PISTONCUP\`
+   (no Sprint references remain; e.g. `idle_pitcrew.scr`).
+4. **HUD / damage overlays**: `qkl_fe2ig.ast!overlays.ast` (363 -> 366
+   entries) gains `PISTONCUP_CARDAM_NORMAL.OVL`,
+   `PISTONCUP_CARDAM_WIDESCREEN.OVL` and `VTV_DRAFT_PISTONCUP_TRAN.XPR`;
+   `OverlayDraft_{normal,widescreen}.ovl` gains
+   `PistonCup=VTV_Draft_PistonCup_TRAN`, and
+   `OverlayCarProfile_{normal,widescreen}.ovl` gains
+   `PistonCup=CoTprofile_TRAN` in both `overlays.ast` and `qkl_fe2ig.ast`
+   root (which also gets `PistonCup_CarDam_{normal,widescreen}.ovl` clones).
+
+### 4.1 Trio race-fix build verification (`work/race_fix_test/out`, 37.2 s)
+
+End-to-end `--preset trio` build exits 0 with **212/212 verification checks
+passed** (`qkl_fe2ig.ast`: 1502 -> 1975 entries, +473 added / 90 replaced);
+`qkl_misc.ast`: 4474 -> 4475 entries; `overlays.ast`: 363 -> 366 entries;
+`pitmanager.ast`: 13 -> 16 entries.  All 83 patched track `.GAL`s, 37 patched
+track `.EDB`s (including explicit `3mperformance400.AST -> MICHIGAN.GAL`), all
+3 cloned pit archives, the HDV physical model, all 40 pit-stop scripts,
+overlays in both locations and every untouched `qkl_misc` entry are verified.
+
+---
+
+## 5. Caveats / Future Hooks
 
 * **In-game launch not part of this automated build**: the archive/texture/RSF
   checks are static; the guest-side claims (SeriesManager dynamic enumeration,
@@ -363,8 +419,10 @@ python tools/convert/build_pistoncup_series.py \
 * **Pacecar paint** is cloned from Sprint (`PISTONCUP\PACECAR\PAINT_COL.XPR`)
   so it shows the COT pacecar texture; `PaceCar_exterior.rsf` remains the
   global vanilla mesh in `qkl_misc`.
-* **qkl_misc.ast / qkl_interface.ast / qkl_stream.ast / storages.ast /
-  default.xex** are never edited (only copied/linked into `--out-dir`).
+* **qkl_interface.ast / qkl_stream.ast / storages.ast / default.xex** are
+  never edited (only copied/linked into `--out-dir`).  `qkl_misc.ast` is
+  repacked for the `Daytona.gal` + `VTV_Draft_PistonCup_TRAN.xpr` race-load
+  fixes (§4); all other entries are preserved.
 * **Mip verification**: `verify_xpr_mips` uses a 25 MAE heuristic.  Extremely
   high-frequency CTEX liveries (e.g. `00Wheelson.cup.car`) peak at ~27 on a
   4x4 DXT1 mip even though every level is freshly encoded; the builder accepts
@@ -378,7 +436,7 @@ python tools/convert/build_pistoncup_series.py \
   additions that do not shrink; stored `.ALT` entries already exist in vanilla
   (130/157).
 
-## 5. Artifacts
+## 6. Artifacts
 
 * `work/pistoncup_series_test/out/` — ready-to-test modded game folder (trio).
 * `work/pistoncup_series_test/out_full/` — full 43-car roster build.

@@ -84,14 +84,20 @@ if _REPO_ROOT not in sys.path:
 from tools.convert import car_to_n09, garage_banner, threedo_to_rsf, xpr_mip  # noqa: E402
 from tools.convert.build_add_driver import (  # noqa: E402
     Addition,
+    _encode_payload,
+    _format_width_limits,
+    _pack_checked,
     repack_archive_with_additions,
     verify_added_archive,
 )
 from tools.convert.build_poc_mcqueen import (  # noqa: E402
+    COPY_CHUNK,
     _sha256_file,
     fnv1a64,
     link_or_copy,
     load_root_archive,
+    repack_archive_to_file,
+    verify_repacked_archive,
 )
 from tools.nascar09 import bgfa, rsf  # noqa: E402
 from tools.nr2003 import car_reader  # noqa: E402
@@ -132,8 +138,64 @@ SERIES_RED = (204, 30, 36)
 SERIES_WHITE = (245, 245, 245)
 
 
+# qkl_fe2ig.ast root entries that are nested .AST archives but NOT per-track
+# archives (so their .GAL/.EDB payloads must not be scanned as track events).
+NON_TRACK_ROOT_ASTS = frozenset({
+    "overlays.ast", "commoninstances.ast", "particles.ast", "sfx_preload.ast",
+    "sfx_swap.ast", "paint.ast", "pitmanager.ast", "commentary_stream.ast",
+    "sfx_stream.ast",
+})
+
+# Series-dependent HUD overlay keys that vanilla only lists for the 3 stock
+# series; PistonCup needs its own key pointing at cloned/stock textures.
+OVERLAY_PISTONCUP_PATCHES = {
+    "overlaydraft_normal.ovl": (
+        b"                Sprint=VTV_Draft_Sprint_TRAN\r\n",
+        b"                PistonCup=VTV_Draft_PistonCup_TRAN\r\n",
+        b"PistonCup=VTV_Draft_PistonCup_TRAN",
+    ),
+    "overlaydraft_widescreen.ovl": (
+        b"                Sprint=VTV_Draft_Sprint_TRAN\r\n",
+        b"                PistonCup=VTV_Draft_PistonCup_TRAN\r\n",
+        b"PistonCup=VTV_Draft_PistonCup_TRAN",
+    ),
+    "overlaycarprofile_normal.ovl": (
+        b"                Sprint=CoTprofile_TRAN\r\n",
+        b"                PistonCup=CoTprofile_TRAN\r\n",
+        b"PistonCup=CoTprofile_TRAN",
+    ),
+    "overlaycarprofile_widescreen.ovl": (
+        b"                Sprint=CoTprofile_TRAN\r\n",
+        b"                PistonCup=CoTprofile_TRAN\r\n",
+        b"PistonCup=CoTprofile_TRAN",
+    ),
+}
+
+GAL_SPRINT_RE = re.compile(rb'Classes="AND: Sprint"', re.IGNORECASE)
+GAL_SPRINT_PATCHED = b'Classes="AND: Sprint, PistonCup"'
+EDB_SPRINT_RE = re.compile(rb'Filter Properties = Sprint', re.IGNORECASE)
+EDB_SPRINT_PATCHED = b'Filter Properties = Sprint, PistonCup'
+
+
 class BuildError(RuntimeError):
     pass
+
+
+class _BytesSource:
+    """In-memory byte source compatible with ``bgfa.BGFAArchive``."""
+
+    def __init__(self, data: bytes):
+        self._data = data
+        self.size = len(data)
+
+    def read_at(self, off: int, n: int) -> bytes:
+        if off < 0 or off + n > self.size:
+            raise ValueError(
+                f"read out of range: off=0x{off:x} n={n} size=0x{self.size:x}")
+        return self._data[off:off + n]
+
+    def close(self) -> None:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -932,6 +994,702 @@ def _read_entry_ci(arc: bgfa.BGFAArchive, name: str) -> bytes:
     return arc.read_entry(e, verify=True)
 
 
+# ---------------------------------------------------------------------------
+# Race-load fixes: .GAL/.EDB, pitmanager, overlays, qkl_misc
+# ---------------------------------------------------------------------------
+def _rewrite_prefix_ci(data: bytes, old: bytes, new: bytes) -> Tuple[bytes, int]:
+    """Replace every case-insensitive occurrence of ``old`` with ``new``."""
+    pat = re.compile(re.escape(old), re.IGNORECASE)
+    return pat.subn(lambda _m: new, data)
+
+
+def _patch_gal_sprint(data: bytes, label: str) -> Tuple[bytes, int]:
+    """Tag the Sprint AutoLoadEntry in a .GAL with PistonCup (leave rest intact)."""
+    matches = list(GAL_SPRINT_RE.finditer(data))
+    if not matches:
+        return data, 0
+    if len(matches) != 1:
+        raise BuildError(f"{label}: expected 1 Sprint .GAL entry, found {len(matches)}")
+    return GAL_SPRINT_RE.sub(GAL_SPRINT_PATCHED, data, count=1), 1
+
+
+def _patch_edb_sprint(data: bytes, label: str) -> Tuple[bytes, int]:
+    """Tag a Sprint .EDB event's Filter Properties with PistonCup."""
+    matches = list(EDB_SPRINT_RE.finditer(data))
+    if not matches:
+        return data, 0
+    if len(matches) != 1:
+        raise BuildError(f"{label}: expected 1 Sprint .EDB filter, found {len(matches)}")
+    return EDB_SPRINT_RE.sub(EDB_SPRINT_PATCHED, data, count=1), 1
+
+
+def _patch_overlay_file(data: bytes, filename: str, label: str) -> bytes:
+    rule = OVERLAY_PISTONCUP_PATCHES.get(filename.lower())
+    if rule is None:
+        raise BuildError(f"{label}: no PistonCup overlay patch rule")
+    old_line, new_line, _needle = rule
+    if data.count(old_line) != 1:
+        raise BuildError(
+            f"{label}: expected exactly one Sprint animation line, "
+            f"found {data.count(old_line)}")
+    if new_line in data:
+        raise BuildError(f"{label}: PistonCup animation line already present")
+    return data.replace(old_line, old_line + new_line, 1)
+
+
+def _repack_archive_streaming(
+    src: bgfa.BGFAArchive,
+    replacements: Dict[int, object],
+    additions: Sequence[Addition],
+    out_path: str,
+    label: str = "",
+    compress_level: int = 9,
+    progress: bool = True,
+) -> dict:
+    """BGFA repack with additions where replacement values may be file paths.
+
+    Bytes replacements behave like ``repack_archive_with_additions``.  A
+    replacement value that is a path (``str``/``PathLike``) is supported for
+    stored entries only and is streamed straight into the output, so multi-GB
+    archives can reference large patched nested archives without holding them
+    in memory.  Untouched payloads are stream-copied verbatim from ``src``.
+    """
+    c = src.cfg
+    align = 1 << c.align_shift
+    replacements = replacements or {}
+    additions = list(additions or [])
+    t0 = time.time()
+    if progress:
+        print(f"  repack{' + add' if additions else ''} {label or out_path}: "
+              f"{src.count} -> {src.count + len(additions)} entries "
+              f"(+{len(additions)} added, {len(replacements)} replaced), "
+              f"off_w={c.off_width} zsize_w={c.zsize_width} "
+              f"delta_w={c.delta_width} align={align} ...")
+
+    for idx, val in replacements.items():
+        if idx < 0 or idx >= src.count:
+            raise IndexError(f"replacement index {idx} out of range for {label}")
+        if not isinstance(val, (bytes, bytearray, str, os.PathLike)):
+            raise TypeError(
+                f"{label}: unsupported replacement value type {type(val)!r}")
+
+    src_hashes = [struct.unpack("<Q", e.hash8)[0] for e in src.entries]
+    was_hash_sorted = (src_hashes == sorted(src_hashes))
+
+    existing_names = {e.name.upper() for e in src.entries}
+    seen_new = set()
+    work_items: List[dict] = []
+    for e in src.entries:
+        work_items.append({
+            "kind": "existing",
+            "entry": e,
+            "name": e.name,
+            "name_raw": e.name_raw,
+            "flag": e.flag,
+            "type_index": e.type_index,
+            "hash8": e.hash8,
+            "hash_val": struct.unpack("<Q", e.hash8)[0],
+        })
+    for add in additions:
+        if not isinstance(add, Addition):
+            raise TypeError("additions must be Addition instances")
+        if not add.name:
+            raise ValueError(f"{label}: added entry has an empty name")
+        key = add.name.upper()
+        if key in existing_names:
+            raise ValueError(f"{label}: added entry {add.name!r} already exists")
+        if key in seen_new:
+            raise ValueError(f"{label}: duplicate added entry {add.name!r}")
+        seen_new.add(key)
+        tmpl = car_to_n09.find_entry_ci(src, add.template_name)
+        if tmpl is None:
+            raise KeyError(
+                f"{label}: template entry {add.template_name!r} not found")
+        enc = add.name.encode("latin-1")
+        name_width = len(tmpl.name_raw)
+        if name_width <= 0:
+            raise ValueError(f"{label}: template {tmpl.name!r} has zero name width")
+        if len(enc) >= name_width:
+            raise ValueError(
+                f"{label}: added name {add.name!r} ({len(enc)} bytes) does not "
+                f"fit template name width {name_width} (needs NUL terminator)")
+        name_raw = enc + b"\x00" * (name_width - len(enc))
+        hash8 = struct.pack("<Q", fnv1a64(add.name))
+        work_items.append({
+            "kind": "added",
+            "entry": None,
+            "name": add.name,
+            "name_raw": name_raw,
+            "flag": tmpl.flag,
+            "type_index": tmpl.type_index,
+            "hash8": hash8,
+            "hash_val": struct.unpack("<Q", hash8)[0],
+            "data": add.data,
+            "template": tmpl,
+        })
+
+    all_hash_vals = [it["hash_val"] for it in work_items]
+    if len(set(all_hash_vals)) != len(all_hash_vals):
+        raise ValueError(f"{label}: duplicate 64-bit name hash in TOC")
+    if was_hash_sorted:
+        work_items.sort(key=lambda it: it["hash_val"])
+
+    new_count = len(work_items)
+    new_toc_size = len(src.prelude) + new_count * src.stride
+    dir_end = src.dir_start + new_count * src.stride
+    cursor = (dir_end + align - 1) & ~(align - 1)
+
+    planned: List[dict] = []
+    for it in work_items:
+        kind = "src"
+        inline = None
+        rep_path: Optional[str] = None
+        if it["kind"] == "existing":
+            e = it["entry"]
+            if e.index in replacements:
+                val = replacements[e.index]
+                if isinstance(val, (bytes, bytearray)):
+                    inline, zsize, delta = _encode_payload(
+                        bytes(val), e.compressed, compress_level, it["name"])
+                    kind = "bytes"
+                else:
+                    if e.compressed:
+                        raise BuildError(
+                            f"{label}: file replacement for compressed entry "
+                            f"{it['name']!r} is unsupported")
+                    rep_path = os.fspath(val)
+                    zsize = os.path.getsize(rep_path)
+                    delta = 0
+                    kind = "path"
+            else:
+                zsize = e.zsize
+                delta = e.delta
+        else:
+            inline, zsize, delta = _encode_payload(
+                it["data"], bool(it["flag"] & 1), compress_level, it["name"])
+            kind = "bytes"
+
+        _pack_checked(zsize, c.zsize_width, f"zsize({it['name']})")
+        if c.delta_width:
+            _pack_checked(delta, c.delta_width, f"delta({it['name']})")
+        elif delta != 0:
+            raise BuildError(
+                f"{label}: entry {it['name']!r} has delta={delta} but "
+                f"delta_width=0")
+        if cursor % align:
+            raise AssertionError("alignment error")
+        off_raw = cursor >> c.align_shift
+        limits = _format_width_limits(c)
+        _pack_checked(off_raw, c.off_width,
+                      f"offset({it['name']}) [offset=0x{cursor:x} "
+                      f"max=0x{limits['max_offset']:x}]")
+        planned.append({
+            "entry": it["entry"],
+            "name": it["name"],
+            "name_raw": it["name_raw"],
+            "flag": it["flag"],
+            "type_index": it["type_index"],
+            "hash8": it["hash8"],
+            "offset": cursor,
+            "off_raw": off_raw,
+            "zsize": zsize,
+            "delta": delta,
+            "inline": inline,
+            "path": rep_path,
+            "kind": kind,
+        })
+        cursor += zsize
+        cursor = (cursor + align - 1) & ~(align - 1)
+
+    limits = _format_width_limits(c)
+    used_max_offset = max((p["offset"] for p in planned), default=0)
+    used_max_zsize = max((p["zsize"] for p in planned), default=0)
+    used_max_delta = max((p["delta"] for p in planned), default=0)
+    if used_max_offset > limits["max_offset"]:
+        raise BuildError(
+            f"{label}: max offset 0x{used_max_offset:x} exceeds off_w limit "
+            f"0x{limits['max_offset']:x}; width promotion required")
+    if used_max_zsize > limits["max_zsize"]:
+        raise BuildError(
+            f"{label}: max zsize {used_max_zsize} exceeds zsize_w limit "
+            f"{limits['max_zsize']}")
+
+    header = bytearray(src.header_raw)
+    struct.pack_into("<I", header, 0x0C, new_count)
+    struct.pack_into("<Q", header, 0x18, new_toc_size)
+
+    dir_blob = bytearray()
+    for p in planned:
+        dir_blob.append(p["flag"])
+        if c.has_type_byte:
+            dir_blob.append(
+                p["type_index"] if p["type_index"] is not None else 0)
+        dir_blob += p["hash8"]
+        dir_blob += p["off_raw"].to_bytes(c.off_width, "little")
+        dir_blob += p["zsize"].to_bytes(c.zsize_width, "little")
+        if c.delta_width:
+            dir_blob += p["delta"].to_bytes(c.delta_width, "little")
+        dir_blob += p["name_raw"]
+    if len(dir_blob) != new_count * src.stride:
+        raise AssertionError("directory size mismatch")
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
+    tmp_path = out_path + ".tmp"
+    with open(tmp_path, "wb") as out:
+        out.write(bytes(header))
+        out.write(src.prelude)
+        out.write(dir_blob)
+        src_read = src.src.read_at
+        for p in planned:
+            gap = p["offset"] - out.tell()
+            if gap < 0:
+                raise AssertionError(f"overlapping payload at {p['name']!r}")
+            if gap:
+                out.write(b"\0" * gap)
+            if p["kind"] == "bytes":
+                out.write(p["inline"])
+            elif p["kind"] == "path":
+                written = 0
+                with open(p["path"], "rb") as fh:
+                    while True:
+                        chunk = fh.read(COPY_CHUNK)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        written += len(chunk)
+                if written != p["zsize"]:
+                    raise BuildError(
+                        f"{label}: replacement file {p['path']!r} changed size "
+                        f"during repack ({written} != {p['zsize']})")
+            else:
+                e = p["entry"]
+                remaining = p["zsize"]
+                pos = e.offset
+                while remaining > 0:
+                    n = min(COPY_CHUNK, remaining)
+                    out.write(src_read(pos, n))
+                    pos += n
+                    remaining -= n
+        final_size = out.tell()
+    os.replace(tmp_path, out_path)
+    dt = time.time() - t0
+    if progress:
+        print(f"    -> {out_path} ({final_size:,} bytes, {new_count} entries) "
+              f"in {dt:.1f}s")
+    return {
+        "path": out_path,
+        "size": final_size,
+        "entries": new_count,
+        "source_entries": src.count,
+        "added": len(additions),
+        "replaced": len(replacements),
+        "was_hash_sorted": was_hash_sorted,
+        "header_updates": {
+            "count": [src.count, new_count],
+            "toc_size": [len(src.prelude) + src.count * src.stride,
+                         new_toc_size],
+        },
+        "limits": limits,
+        "max_offset_used": used_max_offset,
+        "max_zsize_used": used_max_zsize,
+        "max_delta_used": used_max_delta,
+        "seconds": round(dt, 2),
+    }
+
+
+def _verify_streamed_added_archive(
+    src: bgfa.BGFAArchive,
+    out_path: str,
+    additions: Sequence[Addition],
+    replacements: Dict[int, object],
+    label: str = "",
+    sample_untouched: int = 8,
+) -> dict:
+    """Verify output of ``_repack_archive_streaming`` (bytes or path values)."""
+    replacements = replacements or {}
+    additions = list(additions or [])
+    out_arc = bgfa.BGFAArchive(bgfa.SliceSource(out_path))
+    try:
+        expected_count = src.count + len(additions)
+        expected_toc = len(src.prelude) + expected_count * src.stride
+        expected_header = bytearray(src.header_raw)
+        struct.pack_into("<I", expected_header, 0x0C, expected_count)
+        struct.pack_into("<Q", expected_header, 0x18, expected_toc)
+        if out_arc.header_raw != bytes(expected_header):
+            raise AssertionError(f"{label}: BGFA header mismatch")
+        if out_arc.count != expected_count:
+            raise AssertionError(
+                f"{label}: entry count {out_arc.count} != {expected_count}")
+        if out_arc.cfg.raw != src.cfg.raw:
+            raise AssertionError(f"{label}: config changed")
+        if out_arc.type_ids != src.type_ids:
+            raise AssertionError(f"{label}: type id prelude changed")
+        if out_arc.prelude != src.prelude:
+            raise AssertionError(f"{label}: prelude bytes changed")
+        if out_arc.dir_start != src.dir_start or out_arc.stride != src.stride:
+            raise AssertionError(f"{label}: directory layout changed")
+
+        align = 1 << src.cfg.align_shift
+        src_hashes = [struct.unpack("<Q", e.hash8)[0] for e in src.entries]
+        was_hash_sorted = (src_hashes == sorted(src_hashes))
+        out_hashes = [struct.unpack("<Q", e.hash8)[0] for e in out_arc.entries]
+        if was_hash_sorted and out_hashes != sorted(out_hashes):
+            raise AssertionError(f"{label}: output TOC is not hash-sorted")
+        if len(set(out_hashes)) != len(out_hashes):
+            raise AssertionError(f"{label}: duplicate hashes in output TOC")
+        if not was_hash_sorted and out_hashes[:src.count] != src_hashes:
+            raise AssertionError(
+                f"{label}: existing TOC order changed in unsorted archive")
+
+        out_by_name: Dict[str, bgfa.Entry] = {}
+        for e_out in out_arc.entries:
+            key = e_out.name.upper()
+            if key in out_by_name:
+                raise AssertionError(f"{label}: duplicate entry name {e_out.name!r}")
+            out_by_name[key] = e_out
+            if e_out.offset % align:
+                raise AssertionError(f"{label}: entry {e_out.name!r} not aligned")
+            if e_out.offset + e_out.zsize > out_arc.size:
+                raise AssertionError(
+                    f"{label}: entry {e_out.name!r} payload outside file")
+
+        added_checked = 0
+        for add in additions:
+            tmpl = car_to_n09.find_entry_ci(src, add.template_name)
+            if tmpl is None:
+                raise AssertionError(
+                    f"{label}: addition template {add.template_name!r} missing")
+            e_out = out_by_name.get(add.name.upper())
+            if e_out is None or e_out.name != add.name:
+                raise AssertionError(
+                    f"{label}: added entry {add.name!r} missing/misnamed")
+            if e_out.hash8 != struct.pack("<Q", fnv1a64(add.name)):
+                raise AssertionError(
+                    f"{label}: added entry {add.name!r} hash mismatch")
+            if e_out.flag != tmpl.flag or e_out.type_index != tmpl.type_index:
+                raise AssertionError(
+                    f"{label}: added entry {add.name!r} flag/type mismatch")
+            enc = add.name.encode("latin-1")
+            if e_out.name_raw != enc + b"\x00" * (len(tmpl.name_raw) - len(enc)):
+                raise AssertionError(
+                    f"{label}: added entry {add.name!r} name_raw mismatch")
+            if out_arc.read_entry(e_out, verify=True) != add.data:
+                raise AssertionError(
+                    f"{label}: added entry {add.name!r} payload mismatch")
+            added_checked += 1
+
+        replaced_checked = 0
+        for e_src in src.entries:
+            e_out = out_by_name.get(e_src.name.upper())
+            if e_out is None:
+                raise AssertionError(
+                    f"{label}: existing entry {e_src.name!r} missing")
+            if (e_out.name != e_src.name or e_out.flag != e_src.flag or
+                    e_out.type_index != e_src.type_index or
+                    e_out.hash8 != e_src.hash8 or
+                    e_out.name_raw != e_src.name_raw):
+                raise AssertionError(
+                    f"{label}: directory mismatch for {e_src.name!r}")
+            if e_src.index in replacements:
+                val = replacements[e_src.index]
+                if isinstance(val, (bytes, bytearray)):
+                    if out_arc.read_entry(e_out, verify=True) != bytes(val):
+                        raise AssertionError(
+                            f"{label}: replaced entry {e_src.name!r} mismatch")
+                else:
+                    path = os.fspath(val)
+                    if e_out.zsize != os.path.getsize(path):
+                        raise AssertionError(
+                            f"{label}: replaced entry {e_src.name!r} size "
+                            f"mismatch")
+                    with open(path, "rb") as fh:
+                        pos = e_out.offset
+                        while True:
+                            chunk = fh.read(COPY_CHUNK)
+                            if not chunk:
+                                break
+                            if out_arc.src.read_at(pos, len(chunk)) != chunk:
+                                raise AssertionError(
+                                    f"{label}: replaced entry {e_src.name!r} "
+                                    f"payload mismatch")
+                            pos += len(chunk)
+                replaced_checked += 1
+            else:
+                if e_out.zsize != e_src.zsize or e_out.delta != e_src.delta:
+                    raise AssertionError(
+                        f"{label}: untouched entry {e_src.name!r} size changed")
+        if replaced_checked != len(replacements):
+            raise AssertionError(
+                f"{label}: verified {replaced_checked} replacements, expected "
+                f"{len(replacements)}")
+
+        raw_checked = 0
+        untouched = [e for e in src.entries
+                     if e.index not in replacements and e.zsize > 0]
+        pick: List[bgfa.Entry] = []
+        pick += untouched[:2]
+        pick += untouched[-2:]
+        pick += sorted(untouched, key=lambda e: e.zsize,
+                       reverse=True)[:sample_untouched]
+        seen = set()
+        for e_src in pick:
+            if e_src.index in seen:
+                continue
+            seen.add(e_src.index)
+            e_out = out_by_name[e_src.name.upper()]
+            pos = 0
+            while pos < e_src.zsize:
+                n = min(COPY_CHUNK, e_src.zsize - pos)
+                a = src.src.read_at(e_src.offset + pos, n)
+                b = out_arc.src.read_at(e_out.offset + pos, n)
+                if a != b:
+                    raise AssertionError(
+                        f"{label}: untouched raw payload changed for "
+                        f"{e_src.name!r}")
+                pos += n
+            raw_checked += 1
+
+        dec_checked = 0
+        candidates = [e for e in untouched if 0 < e.zsize <= 4 * 1024 * 1024]
+        if candidates:
+            k = min(4, len(candidates))
+            idxs = ([0] if k == 1 else
+                    [int(i * (len(candidates) - 1) / (k - 1)) for i in range(k)])
+            seen_dec = set()
+            for i in idxs:
+                e_src = candidates[i]
+                if e_src.index in seen_dec:
+                    continue
+                seen_dec.add(e_src.index)
+                e_out = out_by_name[e_src.name.upper()]
+                if src.read_entry(e_src, verify=True) != out_arc.read_entry(
+                        e_out, verify=True):
+                    raise AssertionError(
+                        f"{label}: untouched decompressed payload changed for "
+                        f"{e_src.name!r}")
+                dec_checked += 1
+
+        return {
+            "ok": True,
+            "label": label,
+            "entries": out_arc.count,
+            "source_entries": src.count,
+            "was_hash_sorted": was_hash_sorted,
+            "hash_sort_preserved": (not was_hash_sorted) or
+                                   (out_hashes == sorted(out_hashes)),
+            "added_checked": added_checked,
+            "replaced_checked": replaced_checked,
+            "raw_entries_checked": raw_checked,
+            "decompressed_sample_checked": dec_checked,
+        }
+    finally:
+        out_arc.close()
+
+
+def _patch_track_archives(
+    fe_arc: bgfa.BGFAArchive, repack_root: str
+) -> Tuple[Dict[int, str], dict]:
+    """Patch Sprint .GAL/.EDB entries inside every nested track .AST.
+
+    Track archives are stored raw in qkl_fe2ig.ast, so each affected track is
+    read once, patched in memory, written to a work file, and referenced as a
+    streamed path replacement by the qkl_fe2ig repacker.
+    """
+    track_dir = os.path.join(repack_root, "tracks")
+    os.makedirs(track_dir, exist_ok=True)
+    repls: Dict[int, str] = {}
+    patched_tracks: List[dict] = []
+    tracks_total = 0
+    tracks_repacked = 0
+    gal_patched = 0
+    edb_patched = 0
+    for e in fe_arc.entries:
+        low = e.name.lower()
+        if not low.endswith(".ast") or low in NON_TRACK_ROOT_ASTS:
+            continue
+        tracks_total += 1
+        raw = fe_arc.read_entry(e, verify=True)
+        tarc = bgfa.BGFAArchive(_BytesSource(raw))
+        track_repls: Dict[int, bytes] = {}
+        gals: List[str] = []
+        edbs: List[str] = []
+        for te in tarc.entries:
+            tlow = te.name.lower()
+            if tlow.endswith(".gal"):
+                data = tarc.read_entry(te, verify=True)
+                new_data, n = _patch_gal_sprint(data, f"{e.name}!{te.name}")
+                if n:
+                    track_repls[te.index] = new_data
+                    gals.append(te.name)
+                    gal_patched += 1
+            elif tlow.endswith(".edb"):
+                data = tarc.read_entry(te, verify=True)
+                new_data, n = _patch_edb_sprint(data, f"{e.name}!{te.name}")
+                if n:
+                    track_repls[te.index] = new_data
+                    edbs.append(te.name)
+                    edb_patched += 1
+        if track_repls:
+            out_path = os.path.join(track_dir, e.name)
+            repack_archive_to_file(
+                tarc, track_repls, out_path, label=f"{e.name}", progress=False)
+            verify_repacked_archive(
+                tarc, out_path, track_repls, label=f"{e.name}", full=False,
+                sample_untouched=0)
+            repls[e.index] = out_path
+            tracks_repacked += 1
+            patched_tracks.append(
+                {"ast": e.name, "gal": gals, "edb": edbs})
+    return repls, {
+        "tracks_total": tracks_total,
+        "tracks_repacked": tracks_repacked,
+        "gal_patched": gal_patched,
+        "edb_patched": edb_patched,
+        "patched_tracks": patched_tracks,
+    }
+
+
+def _build_pitmanager_archive(
+    fe_arc: bgfa.BGFAArchive, repack_root: str
+) -> Tuple[str, dict]:
+    """Clone Sprint pit archives into PISTONCUP variants inside pitmanager.ast."""
+    pm_entry = car_to_n09.find_entry_ci(fe_arc, "pitmanager.ast")
+    if pm_entry is None:
+        raise KeyError("pitmanager.ast missing in qkl_fe2ig.ast")
+    pm_arc = bgfa.BGFAArchive(bgfa.SliceSource(
+        fe_arc.src.path, base=pm_entry.offset, size=pm_entry.zsize))
+    try:
+        pit_dir = os.path.join(repack_root, "pitmanager")
+        os.makedirs(pit_dir, exist_ok=True)
+        clone_specs = [
+            ("PIT_SPRINT.AST", "PIT_PISTONCUP.AST", True),
+            ("PITANIM_SPRINT_RS.AST", "PITANIM_PISTONCUP_RS.AST", False),
+            ("PITANIM_SPRINT_LS.AST", "PITANIM_PISTONCUP_LS.AST", False),
+        ]
+        additions: List[Addition] = []
+        clone_reports: Dict[str, dict] = {}
+        for src_name, dst_name, rewrite_scr in clone_specs:
+            ce = car_to_n09.find_entry_ci(pm_arc, src_name)
+            if ce is None:
+                raise KeyError(f"pitmanager.ast: {src_name!r} not found")
+            child = bgfa.BGFAArchive(_BytesSource(
+                pm_arc.read_entry(ce, verify=True)))
+            renames: Dict[int, str] = {}
+            script_repls: Dict[int, bytes] = {}
+            for x in child.entries:
+                norm = x.name.replace("/", "\\")
+                if not norm.lower().startswith("sprint\\"):
+                    raise BuildError(
+                        f"{src_name}: entry {x.name!r} lacks SPRINT\\ prefix")
+                renames[x.index] = "PISTONCUP\\" + norm[len("SPRINT\\"):]
+                if rewrite_scr and norm.lower().endswith(".scr"):
+                    data = child.read_entry(x, verify=True)
+                    new_data, n = _rewrite_prefix_ci(
+                        data, b"Sprint\\", b"PISTONCUP\\")
+                    if n == 0:
+                        raise BuildError(
+                            f"{src_name}: {x.name!r} has no Sprint\\ reference")
+                    script_repls[x.index] = new_data
+            out_path = os.path.join(pit_dir, dst_name)
+            rep = repack_archive_to_file(
+                child, script_repls, out_path, label=dst_name, progress=False,
+                renames=renames)
+            ver = verify_repacked_archive(
+                child, out_path, script_repls, label=dst_name, full=True,
+                renames=renames)
+            with open(out_path, "rb") as fh:
+                cloned_bytes = fh.read()
+            additions.append(Addition(dst_name, cloned_bytes, src_name))
+            clone_reports[dst_name] = {
+                "source_archive": src_name,
+                "entries": child.count,
+                "bytes": len(cloned_bytes),
+                "renamed": len(renames),
+                "scripts_rewritten": len(script_repls),
+                "verify": ver,
+            }
+        pm_out = os.path.join(repack_root, "pitmanager.ast")
+        pm_rep = repack_archive_with_additions(
+            pm_arc, {}, additions, pm_out, label="pitmanager.ast",
+            progress=False)
+        pm_ver = verify_added_archive(
+            pm_arc, pm_out, additions, {}, label="pitmanager.ast", full=True)
+        pm_rep.update(pm_ver)
+        pm_rep["added_names"] = [a.name for a in additions]
+        pm_rep["cloned"] = clone_reports
+        return pm_out, pm_rep
+    finally:
+        pm_arc.close()
+
+
+def _build_overlays_assets(
+    fe_arc: bgfa.BGFAArchive, repack_root: str
+) -> Tuple[str, Dict[int, bytes], List[Addition], dict]:
+    """Patch HUD overlays + clone PistonCup damage/VTV assets.
+
+    Returns the rebuilt ``overlays.ast`` path plus qkl_fe2ig root replacements
+    and additions (root PistonCup_CarDam_* clones).
+    """
+    ov_entry = car_to_n09.find_entry_ci(fe_arc, "overlays.ast")
+    if ov_entry is None:
+        raise KeyError("overlays.ast missing in qkl_fe2ig.ast")
+    ov_arc = bgfa.BGFAArchive(_BytesSource(
+        fe_arc.read_entry(ov_entry, verify=True)))
+    ov_repls: Dict[int, bytes] = {}
+    for fname in OVERLAY_PISTONCUP_PATCHES:
+        e = car_to_n09.find_entry_ci(ov_arc, fname)
+        if e is None:
+            raise KeyError(f"overlays.ast: {fname!r} not found")
+        ov_repls[e.index] = _patch_overlay_file(
+            ov_arc.read_entry(e, verify=True), fname,
+            f"overlays.ast!{e.name}")
+    ov_adds: List[Addition] = []
+    for dst, src_name in (
+            ("PISTONCUP_CARDAM_NORMAL.OVL", "SPRINT_CARDAM_NORMAL.OVL"),
+            ("PISTONCUP_CARDAM_WIDESCREEN.OVL", "SPRINT_CARDAM_WIDESCREEN.OVL"),
+            ("VTV_DRAFT_PISTONCUP_TRAN.XPR", "VTV_DRAFT_SPRINT_TRAN.XPR")):
+        se = car_to_n09.find_entry_ci(ov_arc, src_name)
+        if se is None:
+            raise KeyError(f"overlays.ast: {src_name!r} not found")
+        ov_adds.append(Addition(
+            dst, ov_arc.read_entry(se, verify=True), se.name))
+    ov_out = os.path.join(repack_root, "overlays.ast")
+    ov_rep = repack_archive_with_additions(
+        ov_arc, ov_repls, ov_adds, ov_out, label="overlays.ast",
+        progress=False)
+    ov_ver = verify_added_archive(
+        ov_arc, ov_out, ov_adds, ov_repls, label="overlays.ast", full=True)
+    ov_rep.update(ov_ver)
+    ov_rep["added_names"] = [a.name for a in ov_adds]
+
+    root_repls: Dict[int, bytes] = {}
+    for fname in OVERLAY_PISTONCUP_PATCHES:
+        e = car_to_n09.find_entry_ci(fe_arc, fname)
+        if e is None:
+            raise KeyError(f"qkl_fe2ig.ast: {fname!r} not found")
+        root_repls[e.index] = _patch_overlay_file(
+            fe_arc.read_entry(e, verify=True), fname,
+            f"qkl_fe2ig.ast!{e.name}")
+    root_adds: List[Addition] = []
+    for dst, src_name in (
+            ("PistonCup_CarDam_normal.ovl", "Sprint_CarDam_normal.ovl"),
+            ("PistonCup_CarDam_widescreen.ovl",
+             "Sprint_CarDam_widescreen.ovl")):
+        se = car_to_n09.find_entry_ci(fe_arc, src_name)
+        if se is None:
+            raise KeyError(f"qkl_fe2ig.ast: {src_name!r} not found")
+        root_adds.append(Addition(
+            dst, fe_arc.read_entry(se, verify=True), se.name))
+    info = {
+        "overlays_entries": ov_arc.count + len(ov_adds),
+        "overlays_added": [a.name for a in ov_adds],
+        "overlays_repack": ov_rep,
+        "root_fe_added": [a.name for a in root_adds],
+        "root_fe_replaced": [fe_arc.entries[i].name for i in root_repls],
+    }
+    return ov_out, root_repls, root_adds, info
+
+
 def _additions_from_source_prefix(fe_arc: bgfa.BGFAArchive,
                                   src_prefix: str,
                                   dst_prefix: str,
@@ -976,9 +1734,22 @@ def _clone_sprint_shared_assets(fe_arc: bgfa.BGFAArchive) -> List[Addition]:
         e = car_to_n09.find_entry_ci(fe_arc, src)
         if e is None:
             raise KeyError(f"qkl_fe2ig.ast: expected Sprint asset {src!r} not found")
-        additions.append(Addition(dst, fe_arc.read_entry(e, verify=True), e.name))
+        data = fe_arc.read_entry(e, verify=True)
+        if src.lower() == r"sprint\sprint.hdv":
+            old_pm = b"PhysicalModelFile=Sprint.pm"
+            new_pm = b"PhysicalModelFile=PistonCup.pm"
+            if data.count(old_pm) != 1:
+                raise BuildError(
+                    f"{e.name}: expected exactly one {old_pm!r}, "
+                    f"found {data.count(old_pm)}")
+            data = data.replace(old_pm, new_pm, 1)
+            if new_pm not in data or old_pm in data:
+                raise BuildError(f"{e.name}: PhysicalModelFile rewrite failed")
+        additions.append(Addition(dst, data, e.name))
 
-    # Whole directories cloned byte-for-byte under the pistoncup\ prefix.
+    # Whole directories cloned under the pistoncup\ prefix.  Pit-stop scripts
+    # reference Sprint\pit_crew models/animations in their payloads, so those
+    # internal paths are rewritten to PISTONCUP\ too.
     dir_prefixes = [
         ("sprint\\damage\\", "pistoncup\\damage\\"),
         ("sprint\\drivers\\", "pistoncup\\drivers\\"),
@@ -987,8 +1758,21 @@ def _clone_sprint_shared_assets(fe_arc: bgfa.BGFAArchive) -> List[Addition]:
         ("sprint\\props\\", "pistoncup\\props\\"),
     ]
     for src_prefix, dst_prefix in dir_prefixes:
-        additions.extend(_additions_from_source_prefix(
-            fe_arc, src_prefix, dst_prefix))
+        adds = _additions_from_source_prefix(fe_arc, src_prefix, dst_prefix)
+        if src_prefix.lower() == "sprint\\pit_stops\\":
+            rewritten: List[Addition] = []
+            for a in adds:
+                if not a.name.lower().endswith(".scr"):
+                    raise BuildError(
+                        f"unexpected non-.scr entry under {src_prefix}: {a.name}")
+                new_data, n = _rewrite_prefix_ci(
+                    a.data, b"Sprint\\", b"PISTONCUP\\")
+                if n == 0:
+                    raise BuildError(
+                        f"{a.name}: pit-stop script has no Sprint\\ reference")
+                rewritten.append(Addition(a.name, new_data, a.template_name))
+            adds = rewritten
+        additions.extend(adds)
     # settings\player\sprint - *.svm / settings\ai\sprint - *.svm
     for sub in ("settings\\player\\", "settings\\ai\\"):
         prefix = sub + "sprint - "
@@ -1184,10 +1968,13 @@ def verify_pistoncup_output(out_dir: str, specs: Sequence[CarSpec],
                             expected_sw_count: int,
                             expected_sprint_ast_count: int,
                             expected_mapnum_count: Optional[int] = None,
-                            sorted_flags: Optional[Dict[str, bool]] = None) -> dict:
+                            sorted_flags: Optional[Dict[str, bool]] = None,
+                            source_dir: Optional[str] = None,
+                            race_fix_expected: Optional[dict] = None) -> dict:
     """Re-open the built output folder and verify every archive + asset."""
     report: dict = {"checks": [], "archives": {}}
     sorted_flags = sorted_flags or {}
+    race_fix_expected = race_fix_expected or {}
 
     def check(name: str, cond: bool, detail: str = "") -> None:
         report["checks"].append({"name": name, "ok": bool(cond), "detail": detail})
@@ -1301,6 +2088,82 @@ def verify_pistoncup_output(out_dir: str, specs: Sequence[CarSpec],
     finally:
         boot.close()
 
+    # --- qkl_misc.ast (repacked: Daytona.gal + VTV draft clone) ---
+    misc_arc = bgfa.BGFAArchive(
+        bgfa.SliceSource(os.path.join(out_dir, "qkl_misc.ast")))
+    try:
+        exp_misc = race_fix_expected.get("misc_count")
+        if exp_misc is not None:
+            check("qkl_misc_entry_count", misc_arc.count == exp_misc,
+                  f"{misc_arc.count} != {exp_misc}")
+        day_e = car_to_n09.find_entry_ci(misc_arc, "Daytona.gal")
+        check("qkl_misc_daytona_gal_present", day_e is not None)
+        day_txt = misc_arc.read_entry(day_e, verify=True)
+        check("qkl_misc_daytona_gal_patched",
+              GAL_SPRINT_PATCHED in day_txt)
+        check("qkl_misc_daytona_gal_no_unpatched_sprint",
+              b'Classes="AND: Sprint"' not in day_txt)
+        check("qkl_misc_daytona_gal_vanilla_lines_preserved",
+              b'FileAi="Sprint - Day - AI.svm' in day_txt and
+              b'FilePlayerDefault="Sprint - Day - Default.svm' in day_txt)
+        vtv_e = car_to_n09.find_entry_ci(
+            misc_arc, "VTV_Draft_PistonCup_TRAN.xpr")
+        check("qkl_misc_vtv_pistoncup_present", vtv_e is not None)
+        if vtv_e is not None:
+            check("qkl_misc_vtv_pistoncup_nonempty",
+                  len(misc_arc.read_entry(vtv_e, verify=True)) > 0)
+        if source_dir is not None:
+            src_misc = bgfa.BGFAArchive(bgfa.SliceSource(
+                car_to_n09._find_case_insensitive_file(
+                    source_dir, "qkl_misc.ast")))
+            try:
+                check("qkl_misc_source_plus_one_entry",
+                      misc_arc.count == src_misc.count + 1,
+                      f"{misc_arc.count} != {src_misc.count + 1}")
+                src_hashes = [struct.unpack("<Q", e.hash8)[0]
+                              for e in src_misc.entries]
+                out_hashes = [struct.unpack("<Q", e.hash8)[0]
+                              for e in misc_arc.entries]
+                check("qkl_misc_existing_toc_order_preserved",
+                      out_hashes[:src_misc.count] == src_hashes)
+                out_by_name = {e.name.upper(): e for e in misc_arc.entries}
+                check("qkl_misc_unique_names",
+                      len(out_by_name) == len(misc_arc.entries))
+                untouched_checked = 0
+                for e_src in src_misc.entries:
+                    e_out = out_by_name.get(e_src.name.upper())
+                    if (e_out is None or e_out.name != e_src.name or
+                            e_out.flag != e_src.flag or
+                            e_out.type_index != e_src.type_index or
+                            e_out.hash8 != e_src.hash8 or
+                            e_out.name_raw != e_src.name_raw):
+                        check("qkl_misc_untouched_directory_preserved", False,
+                              f"directory mismatch {e_src.name!r}")
+                    if e_src.name.lower() == "daytona.gal":
+                        continue
+                    if (e_out.zsize != e_src.zsize or
+                            e_out.delta != e_src.delta):
+                        check("qkl_misc_untouched_payload_preserved", False,
+                              f"size/delta changed {e_src.name!r}")
+                    pos = 0
+                    while pos < e_src.zsize:
+                        n = min(COPY_CHUNK, e_src.zsize - pos)
+                        a = src_misc.src.read_at(e_src.offset + pos, n)
+                        b = misc_arc.src.read_at(e_out.offset + pos, n)
+                        if a != b:
+                            check("qkl_misc_untouched_payload_preserved", False,
+                                  f"bytes changed {e_src.name!r}")
+                        pos += n
+                    untouched_checked += 1
+                check("qkl_misc_untouched_entries_preserved",
+                      untouched_checked == src_misc.count - 1,
+                      f"{untouched_checked} vs {src_misc.count - 1}")
+            finally:
+                src_misc.close()
+        report["archives"]["qkl_misc.ast"] = {"entries": misc_arc.count}
+    finally:
+        misc_arc.close()
+
     # --- qkl_fe2ig.ast ---
     fe = bgfa.BGFAArchive(bgfa.SliceSource(os.path.join(out_dir, "qkl_fe2ig.ast")))
     try:
@@ -1385,6 +2248,182 @@ def verify_pistoncup_output(out_dir: str, specs: Sequence[CarSpec],
             if nm.endswith(".xpr"):
                 ok, mae = xpr_mips_acceptable(fe.read_entry(e, verify=True))
                 check(f"fe_logo_mips:{nm}", ok, f"max_mae={mae:.2f}")
+
+        # --- race-load fixes: pistoncup.hdv + pit-stop scripts ---
+        hdv_txt = _read_entry_ci(fe, r"pistoncup\pistoncup.hdv")
+        check("fe_pistoncup_hdv_physical_model",
+              b"PhysicalModelFile=PistonCup.pm" in hdv_txt)
+        check("fe_pistoncup_hdv_no_sprint_physical_model",
+              b"PhysicalModelFile=Sprint.pm" not in hdv_txt)
+        idle_scr = _read_entry_ci(fe, r"pistoncup\pit_stops\idle_pitcrew.scr")
+        check("fe_idle_pitcrew_no_sprint_ref",
+              re.search(rb"(?i)sprint\\", idle_scr) is None)
+        check("fe_idle_pitcrew_has_pistoncup_ref",
+              b"PISTONCUP\\" in idle_scr)
+        pit_scr_clean = True
+        pit_scr_count = 0
+        for pe in fe.entries:
+            low = pe.name.lower()
+            if (low.startswith("pistoncup\\pit_stops\\") and
+                    low.endswith(".scr")):
+                pit_scr_count += 1
+                if re.search(rb"(?i)sprint\\",
+                             fe.read_entry(pe, verify=True)) is not None:
+                    pit_scr_clean = False
+                    break
+        check("fe_all_pit_stop_scripts_no_sprint_ref",
+              pit_scr_clean and pit_scr_count == 40, f"count={pit_scr_count}")
+
+        # --- race-load fixes: overlays.ast + qkl_fe2ig root overlays ---
+        ov_entry = car_to_n09.find_entry_ci(fe, "overlays.ast")
+        check("fe_overlays_ast_present", ov_entry is not None)
+        ov_arc = car_to_n09.open_archive_bytes(
+            fe.read_entry(ov_entry, verify=True), "overlays.ast")
+        exp_ov = race_fix_expected.get("overlays_count")
+        if exp_ov is not None:
+            check("overlays_ast_entry_count", ov_arc.count == exp_ov,
+                  f"{ov_arc.count} != {exp_ov}")
+        ov_hashes = [struct.unpack("<Q", x.hash8)[0] for x in ov_arc.entries]
+        check("overlays_ast_hash_sorted", ov_hashes == sorted(ov_hashes))
+        check("overlays_ast_unique_hashes",
+              len(set(ov_hashes)) == len(ov_hashes))
+        for nm in ("PISTONCUP_CARDAM_NORMAL.OVL",
+                   "PISTONCUP_CARDAM_WIDESCREEN.OVL"):
+            check(f"overlays_ast_cardam:{nm}",
+                  car_to_n09.find_entry_ci(ov_arc, nm) is not None)
+        check("overlays_ast_vtv_pistoncup",
+              car_to_n09.find_entry_ci(
+                  ov_arc, "VTV_DRAFT_PISTONCUP_TRAN.XPR") is not None)
+        for fname, rule in OVERLAY_PISTONCUP_PATCHES.items():
+            src_e = car_to_n09.find_entry_ci(ov_arc, fname)
+            rule_bytes = rule[2]
+            check(f"overlays_ast_rule:{fname}",
+                  src_e is not None and
+                  rule_bytes in ov_arc.read_entry(src_e, verify=True))
+        for nm, needle in (
+                ("OverlayDraft_normal.ovl", b"PistonCup=VTV_Draft_PistonCup_TRAN"),
+                ("OverlayDraft_widescreen.ovl", b"PistonCup=VTV_Draft_PistonCup_TRAN"),
+                ("OverlayCarProfile_normal.ovl", b"PistonCup=CoTprofile_TRAN"),
+                ("OverlayCarProfile_widescreen.ovl", b"PistonCup=CoTprofile_TRAN")):
+            re_ov = car_to_n09.find_entry_ci(fe, nm)
+            check(f"fe_root_overlay_rule:{nm}",
+                  re_ov is not None and
+                  needle in fe.read_entry(re_ov, verify=True))
+        for nm in ("PistonCup_CarDam_normal.ovl",
+                   "PistonCup_CarDam_widescreen.ovl"):
+            check(f"fe_root_cardam:{nm}",
+                  car_to_n09.find_entry_ci(fe, nm) is not None)
+        report["archives"]["overlays.ast"] = {"entries": ov_arc.count}
+
+        # --- race-load fixes: pitmanager.ast cloned series pit archives ---
+        pm_entry = car_to_n09.find_entry_ci(fe, "pitmanager.ast")
+        check("fe_pitmanager_present", pm_entry is not None)
+        pm_arc = car_to_n09.open_archive_bytes(
+            fe.read_entry(pm_entry, verify=True), "pitmanager.ast")
+        exp_pm = race_fix_expected.get("pitmanager_count")
+        if exp_pm is not None:
+            check("pitmanager_entry_count", pm_arc.count == exp_pm,
+                  f"{pm_arc.count} != {exp_pm}")
+        pm_hashes = [struct.unpack("<Q", x.hash8)[0] for x in pm_arc.entries]
+        check("pitmanager_hash_sorted", pm_hashes == sorted(pm_hashes))
+        check("pitmanager_unique_hashes",
+              len(set(pm_hashes)) == len(pm_hashes))
+        for nm, exp_count in (("PIT_PISTONCUP.AST", 100),
+                              ("PITANIM_PISTONCUP_RS.AST", 332),
+                              ("PITANIM_PISTONCUP_LS.AST", 294)):
+            sub_e = car_to_n09.find_entry_ci(pm_arc, nm)
+            check(f"pitmanager_child_present:{nm}", sub_e is not None)
+            if sub_e is None:
+                continue
+            sub_arc = car_to_n09.open_archive_bytes(
+                pm_arc.read_entry(sub_e, verify=True), nm)
+            check(f"pitmanager_child_count:{nm}",
+                  sub_arc.count == exp_count,
+                  f"{sub_arc.count} != {exp_count}")
+            sub_hashes = [struct.unpack("<Q", x.hash8)[0]
+                          for x in sub_arc.entries]
+            check(f"pitmanager_child_hash_sorted:{nm}",
+                  sub_hashes == sorted(sub_hashes))
+            check(f"pitmanager_child_unique_hashes:{nm}",
+                  len(set(sub_hashes)) == len(sub_hashes))
+            check(f"pitmanager_child_fnv_hashes:{nm}",
+                  all(struct.unpack("<Q", x.hash8)[0] == fnv1a64(x.name)
+                      for x in sub_arc.entries))
+            check(f"pitmanager_child_prefix:{nm}",
+                  all(x.name.startswith("PISTONCUP\\")
+                      for x in sub_arc.entries))
+            if nm == "PIT_PISTONCUP.AST":
+                scr_count = 0
+                scr_hits = 0
+                for x in sub_arc.entries:
+                    if x.name.lower().endswith(".scr"):
+                        scr_count += 1
+                        if re.search(rb"(?i)sprint\\",
+                                     sub_arc.read_entry(x, verify=True)):
+                            scr_hits += 1
+                check("pitmanager_pit_pistoncup_scripts_clean",
+                      scr_count == 79 and scr_hits == 0,
+                      f"scr={scr_count} hits={scr_hits}")
+        report["archives"]["pitmanager.ast"] = {"entries": pm_arc.count}
+
+        # --- race-load fixes: nested track .AST .GAL/.EDB entries ---
+        track_total = 0
+        track_gal_patched = 0
+        track_gal_unpatched = 0
+        track_edb_patched = 0
+        track_edb_unpatched = 0
+        michigan_ok = False
+        fe_out_path = os.path.join(out_dir, "qkl_fe2ig.ast")
+        for te_outer in fe.entries:
+            low = te_outer.name.lower()
+            if not low.endswith(".ast") or low in NON_TRACK_ROOT_ASTS:
+                continue
+            track_total += 1
+            tsrc = bgfa.SliceSource(
+                fe_out_path, base=te_outer.offset, size=te_outer.zsize)
+            tarc = bgfa.BGFAArchive(tsrc)
+            try:
+                for te in tarc.entries:
+                    tlow = te.name.lower()
+                    if tlow.endswith(".gal"):
+                        d = tarc.read_entry(te, verify=True)
+                        if GAL_SPRINT_PATCHED in d:
+                            track_gal_patched += 1
+                        elif b'Classes="AND: Sprint"' in d:
+                            track_gal_unpatched += 1
+                        if (low == "3mperformance400.ast" and
+                                tlow == "michigan.gal"):
+                            michigan_ok = (
+                                GAL_SPRINT_PATCHED in d and
+                                b'Classes="AND: Sprint"' not in d and
+                                b'FileAi="Sprint - Mic - AI.svm' in d)
+                    elif tlow.endswith(".edb"):
+                        d = tarc.read_entry(te, verify=True)
+                        if EDB_SPRINT_PATCHED in d:
+                            track_edb_patched += 1
+                        elif re.search(
+                                rb"Filter Properties = Sprint(?:\r|\n|$)", d):
+                            track_edb_unpatched += 1
+            finally:
+                tarc.close()
+        exp_tracks = race_fix_expected.get("track_count")
+        if exp_tracks is not None:
+            check("tracks_total_ast_count", track_total == exp_tracks,
+                  f"{track_total} != {exp_tracks}")
+        exp_gal = race_fix_expected.get("track_gal_patched")
+        if exp_gal is not None:
+            check("tracks_gal_patched_count", track_gal_patched == exp_gal,
+                  f"{track_gal_patched} != {exp_gal}")
+        check("tracks_gal_no_unpatched_sprint", track_gal_unpatched == 0,
+              f"{track_gal_unpatched}")
+        exp_edb = race_fix_expected.get("track_edb_patched")
+        if exp_edb is not None:
+            check("tracks_edb_patched_count", track_edb_patched == exp_edb,
+                  f"{track_edb_patched} != {exp_edb}")
+        check("tracks_edb_no_unpatched_sprint", track_edb_unpatched == 0,
+              f"{track_edb_unpatched}")
+        check("tracks_michigan_gal_patched", michigan_ok)
+
         report["archives"]["qkl_fe2ig.ast"] = {"entries": fe.count}
         report["archives"]["paint.ast"] = {"entries": paint_arc.count}
         report["archives"]["SPRINT.AST"] = {"entries": sp_arc.count}
@@ -1437,7 +2476,7 @@ def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
     }
 
     # ---- 1. Preset specs + load selected cars from PCRS2006.zip ----
-    print(f"[1/9] loading preset '{preset}' cars from {zip_path} ...")
+    print(f"[1/10] loading preset '{preset}' cars from {zip_path} ...")
     if preset == "trio":
         specs: List[CarSpec] = [CarSpec(**s.__dict__) for s in TRIO_SPECS]
         cars_by_file = _load_zip_cars(zip_path, [s.car_file for s in specs])
@@ -1456,7 +2495,7 @@ def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
           f"{sorted({s.make for s in specs})}")
 
     # ---- 2. Read vanilla root + nested archives (source strictly read-only) ----
-    print("[2/9] reading vanilla root archives (qkl_boot, qkl_fe2ig, qkl_misc) ...")
+    print("[2/10] reading vanilla root archives (qkl_boot, qkl_fe2ig, qkl_misc) ...")
     boot_arc = load_root_archive(source_dir, "qkl_boot.ast")
     fe_arc = load_root_archive(source_dir, "qkl_fe2ig.ast")
     misc_arc = load_root_archive(source_dir, "qkl_misc.ast")
@@ -1515,7 +2554,7 @@ def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
         }
 
         # ---- 3. Series-level artwork, SRS, GDB clones ----
-        print("[3/9] generating Piston Cup series artwork + SRS/GDB clones ...")
+        print("[3/10] generating Piston Cup series artwork + SRS/GDB clones ...")
         logo_img = render_pistoncup_logo(256, "flat")
         logo3d_img = render_pistoncup_logo(256, "3d")
         background_img = render_pistoncup_background(1024)
@@ -1557,7 +2596,7 @@ def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
         }
 
         # ---- 4. Convert NR2003 exterior bodies (one RSF per unique make) ----
-        print("[4/9] converting exterior 3D bodies from PCRS2006 make_a.3do ...")
+        print("[4/10] converting exterior 3D bodies from PCRS2006 make_a.3do ...")
         make_to_mfr: Dict[int, str] = {}
         for spec in specs:
             if spec.make in make_to_mfr and make_to_mfr[spec.make] != spec.mfr:
@@ -1571,7 +2610,7 @@ def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
         }
 
         # ---- 5. Generate per-car assets ----
-        print(f"[5/9] generating per-car assets for {len(specs)} car(s) ...")
+        print(f"[5/10] generating per-car assets for {len(specs)} car(s) ...")
         assets_by_car: Dict[str, dict] = {}
         for i, spec in enumerate(specs, 1):
             car = cars_by_file[spec.car_file.lower()]
@@ -1592,7 +2631,7 @@ def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
         }
 
         # ---- 6. Build small nested archives + paint.ast ----
-        print("[6/9] repacking + verifying nested archives (full payload checks) ...")
+        print("[6/10] repacking + verifying nested archives (full payload checks) ...")
         veh_adds: List[Addition] = []
         sw_adds: List[Addition] = []
         sprint_adds: List[Addition] = []
@@ -1688,8 +2727,60 @@ def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
         print(f"    verified paint.ast: {paint_ver['entries']} entries, "
               f"replaced={paint_ver['replaced_checked']}")
 
-        # ---- 7. qkl_boot.ast ----
-        print("[7/9] repacking + verifying qkl_boot.ast ...")
+        # ---- 7. Race-load fixes (P0/P1) ----
+        print("[7/10] building race-load fix archives ...")
+        # 7a. qkl_fe2ig.ast nested archives: tracks, pit manager, overlays
+        track_repls, track_info = _patch_track_archives(fe_arc, repack_dir)
+        print(f"    patched track .GAL={track_info['gal_patched']} "
+              f".EDB={track_info['edb_patched']} across "
+              f"{track_info['tracks_repacked']}/{track_info['tracks_total']} "
+              f"track ASTs")
+        pm_out, pm_info = _build_pitmanager_archive(fe_arc, repack_dir)
+        print(f"    rebuilt pitmanager.ast: {pm_info['entries']} entries "
+              f"(+{len(pm_info['added_names'])}: "
+              f"{', '.join(pm_info['added_names'])})")
+        ov_out, ov_root_repls, ov_root_adds, ov_info = (
+            _build_overlays_assets(fe_arc, repack_dir))
+        print(f"    rebuilt overlays.ast: {ov_info['overlays_entries']} entries "
+              f"(+{len(ov_info['overlays_added'])}), patched 4 overlay .ovl "
+              f"in overlays.ast + qkl_fe2ig root")
+        # 7b. qkl_misc.ast: Daytona.gal + VTV draft clone (repacked, not linked)
+        misc_gal_e = car_to_n09.find_entry_ci(misc_arc, "Daytona.gal")
+        if misc_gal_e is None:
+            raise KeyError("qkl_misc.ast: Daytona.gal not found")
+        misc_gal_new, misc_gal_n = _patch_gal_sprint(
+            misc_arc.read_entry(misc_gal_e, verify=True),
+            "qkl_misc.ast!Daytona.gal")
+        if misc_gal_n != 1:
+            raise BuildError("qkl_misc.ast!Daytona.gal: Sprint entry not found")
+        misc_vtv_e = car_to_n09.find_entry_ci(
+            misc_arc, "VTV_Draft_Sprint_TRAN.xpr")
+        if misc_vtv_e is None:
+            raise KeyError("qkl_misc.ast: VTV_Draft_Sprint_TRAN.xpr not found")
+        misc_adds = [Addition(
+            "VTV_Draft_PistonCup_TRAN.xpr",
+            misc_arc.read_entry(misc_vtv_e, verify=True),
+            misc_vtv_e.name)]
+        misc_repls = {misc_gal_e.index: misc_gal_new}
+        misc_out = os.path.join(repack_dir, "qkl_misc.ast")
+        misc_rep = repack_archive_with_additions(
+            misc_arc, misc_repls, misc_adds, misc_out, label="qkl_misc.ast")
+        misc_ver = verify_added_archive(
+            misc_arc, misc_out, misc_adds, misc_repls, label="qkl_misc.ast",
+            full=False, sample_untouched=8)
+        misc_rep.update(misc_ver)
+        misc_rep["added_names"] = [a.name for a in misc_adds]
+        print(f"    verified qkl_misc.ast: {misc_ver['entries']} entries "
+              f"(+{len(misc_adds)}), replaced={misc_ver['replaced_checked']}")
+        report["steps"]["race_fixes"] = {
+            "tracks": track_info,
+            "pitmanager": pm_info,
+            "overlays": ov_info,
+            "qkl_misc": misc_rep,
+        }
+
+        # ---- 8. qkl_boot.ast ----
+        print("[8/10] repacking + verifying qkl_boot.ast ...")
         boot_adds: List[Addition] = [
             Addition("PISTONCUP.SRS", srs_bytes, "SPRINT.SRS"),
         ]
@@ -1774,12 +2865,13 @@ def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
               f"hash_sorted={boot_ver['hash_sort_preserved']}, "
               f"max_offset=0x{boot_rep['max_offset_used']:x}")
 
-        # ---- 8. qkl_fe2ig.ast ----
-        print("[8/9] repacking + verifying qkl_fe2ig.ast (streaming 2.3 GB) ...")
+        # ---- 9. qkl_fe2ig.ast ----
+        print("[9/10] repacking + verifying qkl_fe2ig.ast (streaming 2.3 GB) ...")
         fe_adds: List[Addition] = []
         fe_adds += _clone_sprint_shared_assets(fe_arc)
         fe_adds.append(Addition(r"pistoncup\pistoncup_logo3d.xpr",
                                 logo3d_xpr, TPL_SPRINT_LOGO3D_FE))
+        fe_adds += ov_root_adds
         seen_fe = {a.name.upper() for a in fe_adds}
         for make, info in sorted(body_infos.items()):
             nm = f"{SERIES_FOLDER}\\{info['mfr'].lower()}\\{info['body_file']}"
@@ -1787,13 +2879,26 @@ def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
                 raise BuildError(f"duplicate fe addition {nm}")
             seen_fe.add(nm.upper())
             fe_adds.append(Addition(nm, info["bytes"], TPL_EXTERIOR_RSF))
-        fe_repls = {paint_entry.index: paint_new_data}
+        pm_entry = car_to_n09.find_entry_ci(fe_arc, "pitmanager.ast")
+        ov_entry = car_to_n09.find_entry_ci(fe_arc, "overlays.ast")
+        if pm_entry is None or ov_entry is None:
+            raise KeyError("pitmanager.ast / overlays.ast missing in qkl_fe2ig.ast")
+        fe_repls: Dict[int, object] = {
+            paint_entry.index: paint_new_data,
+            pm_entry.index: pm_out,
+            ov_entry.index: ov_out,
+        }
+        for idx in list(track_repls) + list(ov_root_repls):
+            if idx in fe_repls:
+                raise BuildError(f"duplicate qkl_fe2ig replacement index {idx}")
+        fe_repls.update(track_repls)
+        fe_repls.update(ov_root_repls)
         fe_tmp = os.path.join(out_dir, "qkl_fe2ig.ast.tmp")
-        fe_rep = repack_archive_with_additions(
+        fe_rep = _repack_archive_streaming(
             fe_arc, fe_repls, fe_adds, fe_tmp, label="qkl_fe2ig.ast")
-        fe_ver = verify_added_archive(
+        fe_ver = _verify_streamed_added_archive(
             fe_arc, fe_tmp, fe_adds, fe_repls, label="qkl_fe2ig.ast",
-            full=False, sample_untouched=8)
+            sample_untouched=8)
         fe_rep.update(fe_ver)
         fe_rep["added_names"] = [a.name for a in fe_adds]
         fe_final = os.path.join(out_dir, "qkl_fe2ig.ast")
@@ -1804,17 +2909,21 @@ def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
               f"(+{len(fe_adds)}), replaced={fe_ver['replaced_checked']}, "
               f"hash_sorted={fe_ver['hash_sort_preserved']}")
 
-        # ---- 9. Output folder + final verification ----
-        print("[9/9] writing output folder + final verification ...")
-        boot_dst = os.path.join(out_dir, "qkl_boot.ast")
-        boot_tmp = boot_dst + ".tmp"
-        if os.path.exists(boot_tmp):
-            os.unlink(boot_tmp)
-        shutil.copy2(boot_out, boot_tmp)
-        os.replace(boot_tmp, boot_dst)
+        # ---- 10. Output folder + final verification ----
+        print("[10/10] writing output folder + final verification ...")
+        for src, dst in (
+                (boot_out, os.path.join(out_dir, "qkl_boot.ast")),
+                (misc_out, os.path.join(out_dir, "qkl_misc.ast"))):
+            tmp = dst + ".tmp"
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            shutil.copy2(src, tmp)
+            os.replace(tmp, dst)
+        print(f"    qkl_misc.ast: repacked copy "
+              f"({os.path.getsize(os.path.join(out_dir, 'qkl_misc.ast')):,} bytes)")
         linked = {}
         for name in ("default.xex", "storages.ast", "qkl_interface.ast",
-                     "qkl_misc.ast", "qkl_stream.ast"):
+                     "qkl_stream.ast"):
             src_path = car_to_n09._find_case_insensitive_file(source_dir, name)
             dst_path = os.path.join(out_dir, os.path.basename(src_path))
             method = link_or_copy(src_path, dst_path)
@@ -1832,6 +2941,14 @@ def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
             "swappables.ast": bool(small_reports["swappables.ast"].get("was_hash_sorted")),
         }
         report["steps"]["hash_sorted_source"] = sorted_flags
+        race_fix_expected = {
+            "misc_count": misc_arc.count + len(misc_adds),
+            "overlays_count": ov_info["overlays_entries"],
+            "pitmanager_count": pm_info["entries"],
+            "track_count": track_info["tracks_total"],
+            "track_gal_patched": track_info["gal_patched"],
+            "track_edb_patched": track_info["edb_patched"],
+        }
         final = verify_pistoncup_output(
             out_dir, specs, body_infos, assets_by_car,
             expected_boot_count=boot_arc.count + len(boot_adds),
@@ -1842,6 +2959,8 @@ def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
             expected_mapnum_count=(mapnum_arc.count + len(use_mapnum_adds)
                                    if use_mapnum_adds else mapnum_arc.count),
             sorted_flags=sorted_flags,
+            source_dir=source_dir,
+            race_fix_expected=race_fix_expected,
         )
         report["steps"]["final_verification"] = {
             "ok": final["ok"],
