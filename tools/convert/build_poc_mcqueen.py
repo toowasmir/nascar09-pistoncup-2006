@@ -37,6 +37,7 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 import sys
 import time
 import zlib
@@ -90,10 +91,21 @@ def _pack_checked(value: int, width: int, what: str) -> bytes:
     return value.to_bytes(width, "little")
 
 
+def fnv1a64(name: str) -> int:
+    """EA Tiburon BGFA1.05 TOC name hash: FNV-1a-64(name.upper())."""
+    h = 0xCBF29CE484222325
+    for b in name.upper().encode("latin-1"):
+        h ^= b
+        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
 def repack_archive_to_file(src: bgfa.BGFAArchive, replacements: Dict[int, bytes],
                            out_path: str, compress_level: int = 9,
-                           label: str = "", progress: bool = True) -> dict:
-    """Rebuild a BGFA1.05 archive replacing selected entry payloads.
+                           label: str = "", progress: bool = True,
+                           renames: Optional[Dict[int, str]] = None) -> dict:
+    """Rebuild a BGFA1.05 archive replacing selected entry payloads (with
+    optional entry renames + FNV-1a-64 hash recompute + hash-sorted TOC).
 
     Unlike ``bgfa.repack_archive`` this streams untouched payloads straight
     from the source and only re-deflates replaced compressed entries, so
@@ -104,23 +116,47 @@ def repack_archive_to_file(src: bgfa.BGFAArchive, replacements: Dict[int, bytes]
     """
     c = src.cfg
     align = 1 << c.align_shift
+    renames = renames or {}
     t0 = time.time()
     if progress:
         print(f"  repack {label or out_path}: {src.count} entries, "
               f"off_w={c.off_width} zsize_w={c.zsize_width} "
               f"delta_w={c.delta_width} align={align} ...")
 
-    # Validate replacement indices early.
+    # Validate replacement / rename indices early.
     for idx in replacements:
         if idx < 0 or idx >= src.count:
             raise IndexError(f"replacement index {idx} out of range for {label}")
+    for idx in renames:
+        if idx < 0 or idx >= src.count:
+            raise IndexError(f"rename index {idx} out of range for {label}")
+
+    src_hashes = [struct.unpack("<Q", e.hash8)[0] for e in src.entries]
+    was_hash_sorted = (src_hashes == sorted(src_hashes))
 
     dir_end = src.dir_start + src.count * src.stride
     cursor = (dir_end + align - 1) & ~(align - 1)
 
-    entries = src.entries
+    work_items = []
+    for e in src.entries:
+        if e.index in renames:
+            new_name = renames[e.index]
+            enc = new_name.encode("latin-1")
+            name_width = len(e.name_raw)
+            if len(enc) >= name_width:
+                raise ValueError(f"{label}: renamed entry {new_name!r} exceeds name_width={name_width}")
+            name_raw = enc + b"\x00" * (name_width - len(enc))
+            hash8 = struct.pack("<Q", fnv1a64(new_name))
+        else:
+            new_name = e.name
+            name_raw = e.name_raw
+            hash8 = e.hash8
+        work_items.append((struct.unpack("<Q", hash8)[0], e, new_name, name_raw, hash8))
+    if was_hash_sorted and renames:
+        work_items.sort(key=lambda item: item[0])
+
     planned: List[dict] = []
-    for e in entries:
+    for _, e, new_name, name_raw, hash8 in work_items:
         if e.index in replacements:
             data = replacements[e.index]
             if e.compressed:
@@ -129,7 +165,7 @@ def repack_archive_to_file(src: bgfa.BGFAArchive, replacements: Dict[int, bytes]
                     comp = zlib.compress(data, 1)
                 if len(comp) >= len(data):
                     raise ValueError(
-                        f"replaced compressed entry {e.name!r} does not compress "
+                        f"replaced compressed entry {new_name!r} does not compress "
                         f"({len(data)} -> {len(comp)})")
                 raw_inline = comp
                 zsize = len(comp)
@@ -145,19 +181,20 @@ def repack_archive_to_file(src: bgfa.BGFAArchive, replacements: Dict[int, bytes]
             zsize = e.zsize
             delta = e.delta
         # Field width checks (offsets computed below).
-        _pack_checked(zsize, c.zsize_width, f"zsize({e.name})")
+        _pack_checked(zsize, c.zsize_width, f"zsize({new_name})")
         if c.delta_width:
-            _pack_checked(delta, c.delta_width, f"delta({e.name})")
+            _pack_checked(delta, c.delta_width, f"delta({new_name})")
         elif delta != 0:
             raise FieldWidthError(
-                f"entry {e.name!r} has delta={delta} but delta_width=0")
+                f"entry {new_name!r} has delta={delta} but delta_width=0")
         if cursor % align:
             raise AssertionError("alignment error")
         off_raw = cursor >> c.align_shift
         _pack_checked(off_raw, c.off_width,
-                      f"offset({e.name}) [offset=0x{cursor:x} max=0x{_format_width_limits(c)['max_offset']:x}]")
+                      f"offset({new_name}) [offset=0x{cursor:x} max=0x{_format_width_limits(c)['max_offset']:x}]")
         planned.append({
-            "entry": e, "offset": cursor, "off_raw": off_raw,
+            "entry": e, "new_name": new_name, "name_raw": name_raw, "hash8": hash8,
+            "offset": cursor, "off_raw": off_raw,
             "zsize": zsize, "delta": delta, "inline": raw_inline,
             "from_src": raw_from_src,
         })
@@ -186,12 +223,12 @@ def repack_archive_to_file(src: bgfa.BGFAArchive, replacements: Dict[int, bytes]
         dir_blob.append(e.flag)
         if c.has_type_byte:
             dir_blob.append(e.type_index if e.type_index is not None else 0)
-        dir_blob += e.hash8
+        dir_blob += p["hash8"]
         dir_blob += p["off_raw"].to_bytes(c.off_width, "little")
         dir_blob += p["zsize"].to_bytes(c.zsize_width, "little")
         if c.delta_width:
             dir_blob += p["delta"].to_bytes(c.delta_width, "little")
-        dir_blob += e.name_raw
+        dir_blob += p["name_raw"]
     if len(dir_blob) != src.count * src.stride:
         raise AssertionError("directory size changed")
 
@@ -254,10 +291,22 @@ def replace_by_names(archive: bgfa.BGFAArchive, mapping: Dict[str, bytes],
     return out
 
 
+def rename_by_names(archive: bgfa.BGFAArchive, mapping: Dict[str, str],
+                    label: str) -> Dict[int, str]:
+    out: Dict[int, str] = {}
+    for old_name, new_name in mapping.items():
+        e = car_to_n09.find_entry_ci(archive, old_name)
+        if e is None:
+            raise KeyError(f"{label}: rename entry {old_name!r} not found")
+        out[e.index] = new_name
+    return out
+
+
 def verify_repacked_archive(src: bgfa.BGFAArchive, out_path: str,
                             replacements: Dict[int, bytes],
                             label: str = "", full: bool = False,
-                            sample_untouched: int = 8) -> dict:
+                            sample_untouched: int = 8,
+                            renames: Optional[Dict[int, str]] = None) -> dict:
     """Re-open a repacked archive and verify directory, offsets and payloads.
 
     ``full=True`` decompresses/compares EVERY entry (used for small nested
@@ -266,6 +315,7 @@ def verify_repacked_archive(src: bgfa.BGFAArchive, out_path: str,
     bounds, and raw-equality of a sample of untouched entries including the
     largest ones.
     """
+    renames = renames or {}
     out_arc = bgfa.BGFAArchive(bgfa.SliceSource(out_path))
     try:
         if out_arc.count != src.count:
@@ -276,32 +326,43 @@ def verify_repacked_archive(src: bgfa.BGFAArchive, out_path: str,
             raise AssertionError(f"{label}: type id table changed")
         align = 1 << src.cfg.align_shift
         checked_entries = 0
-        # Directory metadata + bounds.
-        for e_src, e_out in zip(src.entries, out_arc.entries):
-            if (e_src.name_raw != e_out.name_raw or e_src.flag != e_out.flag or
+
+        src_hashes = [struct.unpack("<Q", e.hash8)[0] for e in src.entries]
+        out_hashes = [struct.unpack("<Q", e.hash8)[0] for e in out_arc.entries]
+        if src_hashes == sorted(src_hashes) and out_hashes != sorted(out_hashes):
+            raise AssertionError(f"{label}: output TOC is no longer hash-sorted")
+
+        out_by_name = {e.name.upper(): e for e in out_arc.entries}
+        for e_src in src.entries:
+            exp_name = renames.get(e_src.index, e_src.name)
+            e_out = out_by_name.get(exp_name.upper())
+            if e_out is None:
+                raise AssertionError(f"{label}: expected entry {exp_name!r} missing in output")
+            exp_hash = struct.pack("<Q", fnv1a64(exp_name)) if e_src.index in renames else e_src.hash8
+            if (e_src.flag != e_out.flag or
                     e_src.type_index != e_out.type_index or
-                    e_src.hash8 != e_out.hash8):
+                    exp_hash != e_out.hash8):
                 raise AssertionError(
-                    f"{label}: directory mismatch at entry {e_src.index} {e_src.name!r}")
+                    f"{label}: directory mismatch at entry {exp_name!r}")
             if e_out.offset % align:
-                raise AssertionError(f"{label}: entry {e_src.name!r} offset not aligned")
+                raise AssertionError(f"{label}: entry {e_out.name!r} offset not aligned")
             if e_out.offset + e_out.zsize > out_arc.size:
-                raise AssertionError(f"{label}: entry {e_src.name!r} payload outside file")
+                raise AssertionError(f"{label}: entry {e_out.name!r} payload outside file")
             if e_src.index in replacements:
                 expected = replacements[e_src.index]
                 data = out_arc.read_entry(e_out, verify=True)
                 if data != expected:
                     raise AssertionError(
-                        f"{label}: replaced entry {e_src.name!r} payload mismatch")
+                        f"{label}: replaced entry {e_out.name!r} payload mismatch")
                 checked_entries += 1
             else:
                 if e_out.zsize != e_src.zsize or e_out.delta != e_src.delta:
                     raise AssertionError(
-                        f"{label}: untouched entry {e_src.name!r} size/delta changed")
+                        f"{label}: untouched entry {e_out.name!r} size/delta changed")
                 if full:
                     if out_arc.read_entry(e_out, verify=True) != src.read_entry(e_src, verify=True):
                         raise AssertionError(
-                            f"{label}: untouched entry {e_src.name!r} payload changed")
+                            f"{label}: untouched entry {e_out.name!r} payload changed")
                     checked_entries += 1
 
         # For large archives verify raw copy equality for first/last/largest entries.
@@ -317,7 +378,7 @@ def verify_repacked_archive(src: bgfa.BGFAArchive, out_path: str,
                 if e_src.index in seen:
                     continue
                 seen.add(e_src.index)
-                e_out = out_arc.entries[e_src.index]
+                e_out = out_by_name[renames.get(e_src.index, e_src.name).upper()]
                 # compare raw stored bytes in chunks (no decompression)
                 pos = 0
                 n_total = e_src.zsize
@@ -334,6 +395,7 @@ def verify_repacked_archive(src: bgfa.BGFAArchive, out_path: str,
             "ok": True,
             "full_payload_check": full,
             "replaced_checked": sum(1 for i in replacements),
+            "renamed_checked": len(renames),
             "entries_checked_full": checked_entries,
             "raw_entries_checked": raw_checked,
         }
@@ -475,24 +537,27 @@ def build_poc(iso: Optional[str], extracted_dir: Optional[str], zip_path: str,
     car_to_n09.write_asset_bundle(repls, assets_dir, templates)
     report["steps"]["car_convert"] = {
         "templates": templates.extra_info,
-        "assets": {g: {n: len(d) for n, d in m.items()} for g, m in repls.items()},
+        "assets": {g: {n: len(d) for n, d in m.items()} for g, m in repls.items() if g != "renames"},
+        "renames": repls.get("renames", {}),
     }
 
     # 4. Repack & verify small nested archives FIRST.
     print("[4/8] repacking + verifying small nested BGFA archives ...")
+    ren_groups = repls.get("renames", {})
     small_arcs = {
-        "vehicles.ast": (car_to_n09.open_archive_bytes(veh_data, "vehicles.ast"), repls["vehicles"]),
-        "swappables.ast": (car_to_n09.open_archive_bytes(sw_data, "swappables.ast"), repls["swappables"]),
-        "SPRINT.AST": (car_to_n09.open_archive_bytes(sprint_data, "SPRINT.AST"), repls["sprint"]),
-        "MAPNUMBERS.AST": (car_to_n09.open_archive_bytes(mapnum_data, "MAPNUMBERS.AST"), repls["mapnumbers"]),
+        "vehicles.ast": (car_to_n09.open_archive_bytes(veh_data, "vehicles.ast"), repls["vehicles"], ren_groups.get("vehicles", {})),
+        "swappables.ast": (car_to_n09.open_archive_bytes(sw_data, "swappables.ast"), repls["swappables"], {}),
+        "SPRINT.AST": (car_to_n09.open_archive_bytes(sprint_data, "SPRINT.AST"), repls["sprint"], ren_groups.get("sprint", {})),
+        "MAPNUMBERS.AST": (car_to_n09.open_archive_bytes(mapnum_data, "MAPNUMBERS.AST"), repls["mapnumbers"], {}),
     }
     small_outputs: Dict[str, bytes] = {}
     small_reports = {}
-    for name, (arc, name_map) in small_arcs.items():
+    for name, (arc, name_map, ren_map) in small_arcs.items():
         idx_map = replace_by_names(arc, name_map, name)
+        ren_idx = rename_by_names(arc, ren_map, name) if ren_map else {}
         out_path = os.path.join(small_dir, name)
-        rep = repack_archive_to_file(arc, idx_map, out_path, label=name)
-        ver = verify_repacked_archive(arc, out_path, idx_map, label=name, full=True)
+        rep = repack_archive_to_file(arc, idx_map, out_path, label=name, renames=ren_idx)
+        ver = verify_repacked_archive(arc, out_path, idx_map, label=name, full=True, renames=ren_idx)
         rep.update(ver)
         small_reports[name] = rep
         with open(out_path, "rb") as fh:

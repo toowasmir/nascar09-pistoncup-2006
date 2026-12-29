@@ -492,14 +492,14 @@ def make_driverphoto(template_dds: bytes, livery_img: Image.Image) -> bytes:
 
 
 def _replace_ini_line(text: str, key: str, new_line: str) -> str:
-    pattern = re.compile(r"(?im)^([ \t]*" + re.escape(key) + r"[ \t]*=).*$")
+    pattern = re.compile(r"(?im)^([ \t]*" + re.escape(key) + r"[ \t]*=)[^\r\n]*")
     if not pattern.search(text):
         return text
     return pattern.sub(lambda m: new_line, text, count=1)
 
 
 def make_veh(template_bytes: bytes, number: str = "95",
-             driver: str = "McQueen, Lightning",
+             driver: str = "Lightning, McQueen",
              color: Tuple[int, int, int] = RUSTEZE_RED,
              team: Optional[str] = "Rust-eze") -> bytes:
     text = template_bytes.decode("latin-1")
@@ -545,7 +545,7 @@ def load_car(zip_or_dir: str, car_selector: str = DEFAULT_CAR) -> car_reader.Cup
 
 def build_slot_assets(car: car_reader.CupCar, templates: TemplateBundle,
                       number: str = "95",
-                      driver: str = "McQueen, Lightning",
+                      driver: str = "Lightning, McQueen",
                       verbose: bool = True) -> Dict[str, Dict[str, bytes]]:
     """Generate all replacement payloads for the slot.
 
@@ -598,11 +598,40 @@ def build_slot_assets(car: car_reader.CupCar, templates: TemplateBundle,
 
     mapnumbers_repl = {templates.mapnumber_name: mapnumber}
 
+    # NASCAR 09 resolves scheme subdirs from the .VEH Number= value, NOT the
+    # slot folder token (verified on vanilla 21B -> 21-01 and 44B -> 44-01).
+    # When Number changes (e.g. slot 99 -> Number=95), rename scheme subdirs
+    # (<slot>-01 -> <number>-01) inside vehicles.ast and SPRINT.AST!
+    vehicles_renames: Dict[str, str] = {}
+    sprint_renames: Dict[str, str] = {}
+    if number.upper() != templates.car.upper():
+        def _rename_scheme_path(entry_name: str) -> str:
+            parts = entry_name.split("\\")
+            # e.g. SPRINT\FORD\99\99-01\01.ALT -> SPRINT\FORD\99\95-01\01.ALT
+            if len(parts) >= 5 and "-" in parts[3]:
+                prefix, suffix = parts[3].split("-", 1)
+                if prefix.upper() == templates.car.upper():
+                    parts[3] = f"{number}-{suffix}"
+            return "\\".join(parts)
+
+        for name in templates.alt_entries:
+            new_name = _rename_scheme_path(name)
+            if new_name != name:
+                vehicles_renames[name] = new_name
+        for name in list(templates.paint_entries) + list(templates.team_entries):
+            new_name = _rename_scheme_path(name)
+            if new_name != name:
+                sprint_renames[name] = new_name
+
     return {
         "vehicles": vehicles_repl,
         "swappables": swappables_repl,
         "sprint": sprint_repl,
         "mapnumbers": mapnumbers_repl,
+        "renames": {
+            "vehicles": vehicles_renames,
+            "sprint": sprint_renames,
+        },
     }
 
 
@@ -610,6 +639,8 @@ def write_asset_bundle(repls: Dict[str, Dict[str, bytes]], out_dir: str,
                        templates: TemplateBundle) -> None:
     os.makedirs(out_dir, exist_ok=True)
     for group, mapping in repls.items():
+        if group == "renames":
+            continue
         for name, data in mapping.items():
             rel = name.replace("\\", "/").lstrip("/")
             dest = os.path.join(out_dir, group, rel)
