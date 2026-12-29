@@ -653,17 +653,35 @@ def encode_mesh(vf: "rsfmt.VFormat", positions, normals, binormals, uvs,
     return bytes(vbuf), ibuf
 
 
-def degenerate_geometry(vf: "rsfmt.VFormat"):
-    """Single hidden zero-area triangle: 3 identical verts at (0,0,0)."""
+def degenerate_geometry(vf: "rsfmt.VFormat", vert_count: int = 3):
+    """Single hidden zero-area triangle: vert_count identical verts at (0,0,0).
+
+    For MOEG slots with blendshape/morph payloads (has_morph=1), vert_count MUST
+    match the original stream vertex count so the engine's morph-target table
+    length stays 100% consistent with the vertex buffer.
+    """
+    n = max(3, int(vert_count))
     vbuf, ibuf = encode_mesh(
         vf,
-        positions=[(0.0, 0.0, 0.0)] * 3,
-        normals=[(0.0, 1.0, 0.0)] * 3,
-        binormals=[(1.0, 0.0, 0.0)] * 3,
-        uvs=[(0.0, 0.0)] * 3,
+        positions=[(0.0, 0.0, 0.0)] * n,
+        normals=[(0.0, 1.0, 0.0)] * n,
+        binormals=[(1.0, 0.0, 0.0)] * n,
+        uvs=[(0.0, 0.0)] * n,
         triangles=[(0, 1, 2)],
     )
     return vbuf, ibuf
+
+
+def moeg_has_morph(moeg: "rsfmt.Moeg") -> bool:
+    """Return True if the raw MOEG record carries a per-vertex morph payload."""
+    name_bytes = moeg.name.encode("latin-1")
+    pos = moeg.raw.find(name_bytes)
+    if pos < 0:
+        return False
+    after_name = pos + len(name_bytes) + 1
+    if after_name + 26 > len(moeg.raw):
+        return False
+    return moeg.raw[after_name + 25] != 0
 
 
 # ---------------------------------------------------------------------------
@@ -725,7 +743,12 @@ def is_kept_wheel_or_shadow(name: str) -> bool:
 
 
 def select_target_slots(g: "rsfmt.Geom") -> Dict[str, dict]:
-    """Pick ONE primary painted slot per LOD level (roof slot if present)."""
+    """Pick ONE primary painted slot per LOD level.
+
+    Strongly prefer static, non-morphed (has_morph=0) Carpaint slots (such as
+    glassShape_Carpaint_LOD1_NoBlends on LOD_12000/LOD_4000 and roofShape on
+    LOD_1000/LOD_500) so we never change vertex count on a morph-target mesh.
+    """
     targets: Dict[str, dict] = {}
     for lod in LOD_ORDER:
         candidates = []
@@ -737,8 +760,10 @@ def select_target_slots(g: "rsfmt.Geom") -> Dict[str, dict]:
                 candidates.append(m)
         if not candidates:
             continue
-        roof = [m for m in candidates if "|roof|" in m.name]
-        chosen = roof[0] if roof else candidates[0]
+        non_morph = [m for m in candidates if not moeg_has_morph(g.moeg[m.index])]
+        pool = non_morph if non_morph else candidates
+        roof = [m for m in pool if "|roof|" in m.name]
+        chosen = roof[0] if roof else pool[0]
         targets[lod] = {
             "mesh_index": chosen.index,
             "name": chosen.name,
@@ -747,6 +772,7 @@ def select_target_slots(g: "rsfmt.Geom") -> Dict[str, dict]:
             "vfmt_index": chosen.vfmt_index,
             "stream_index": chosen.stream_index,
             "index_index": chosen.index_index,
+            "has_morph": moeg_has_morph(g.moeg[chosen.index]),
             "candidates": [m.index for m in candidates],
         }
     return targets
@@ -797,6 +823,17 @@ def inject_into_rsf(template_bytes: bytes, converted: ConvertedMesh, make: int):
     moeg_raws = [m.raw for m in g.moeg]
     if len(moeg_raws) != len(mesh_dws):
         raise ValueError("MOEG/mesh count mismatch")
+    # The final MOEG record in rsf.py absorbs any trailing 16-byte chunk
+    # alignment padding from GEOM. Strip that trailing zero padding so we
+    # can re-pad cleanly to a 16-byte boundary after rewriting GEOM.
+    last_moeg = g.moeg[-1]
+    if not moeg_has_morph(last_moeg):
+        nb = last_moeg.name.encode("latin-1")
+        npos = last_moeg.raw.find(nb)
+        if npos >= 0:
+            exact_last_len = npos + len(nb) + 1 + 43
+            if exact_last_len <= len(moeg_raws[-1]) and all(b == 0 for b in moeg_raws[-1][exact_last_len:]):
+                moeg_raws[-1] = moeg_raws[-1][:exact_last_len]
 
     # Cache encoded geometry per target VFMT index.
     encoded_cache: Dict[int, Tuple[bytes, bytes, int, int]] = {}
@@ -811,7 +848,7 @@ def inject_into_rsf(template_bytes: bytes, converted: ConvertedMesh, make: int):
             converted.uvs, converted.triangles,
         )
         encoded_cache[vfi] = (vbuf, ibuf, len(converted.positions), len(converted.triangles))
-    deg_cache: Dict[int, Tuple[bytes, bytes]] = {}
+    deg_cache: Dict[Tuple[int, int], Tuple[bytes, bytes]] = {}
 
     disposition = []
     kept_indices = []
@@ -834,10 +871,14 @@ def inject_into_rsf(template_bytes: bytes, converted: ConvertedMesh, make: int):
             kept_indices.append(i)
             disposition.append("KEEP")
         else:
-            if vfi not in deg_cache:
-                deg_cache[vfi] = degenerate_geometry(vf)
-            vbuf, ibuf = deg_cache[vfi]
-            streams[i].count = 3
+            # Preserve exact vertex count on morph-enabled slots so MOEG morph
+            # vertex tables remain 100% consistent with STRM.count.
+            collapse_vc = g.streams[i].count if moeg_has_morph(g.moeg[i]) else 3
+            cache_key = (vfi, collapse_vc)
+            if cache_key not in deg_cache:
+                deg_cache[cache_key] = degenerate_geometry(vf, vert_count=collapse_vc)
+            vbuf, ibuf = deg_cache[cache_key]
+            streams[i].count = collapse_vc
             streams[i].stride = vf.stride
             streams[i].vfmt_index = vfi
             streams[i].data = vbuf
@@ -849,6 +890,11 @@ def inject_into_rsf(template_bytes: bytes, converted: ConvertedMesh, make: int):
             disposition.append("COLLAPSE")
 
     payload = serialize_geom_payload(vfmts, streams, indices, mesh_dws, moeg_raws)
+    # Pad GEOM chunk payload to 16-byte alignment (matching vanilla RSF chunks
+    # so TEXT, SHDR, MATL, and SGRF all begin on 16-byte boundaries).
+    pad_len = (-len(payload)) & 15
+    if pad_len:
+        payload += b"\x00" * pad_len
     chunks_out = [tpl.header]
     for c in tpl.chunks:
         if c.name == "GEOM":
@@ -890,8 +936,10 @@ def verify_output(template_bytes: bytes, out_bytes: bytes, report: dict,
         if not cond:
             raise RuntimeError(f"verification failed: {name} {detail}")
 
-    # Container / preserved chunks
+    # Container / preserved chunks + 16-byte chunk alignment
     check("magic", out_bytes[:4] == b"RSF\x00")
+    check("file_16b_aligned", len(out_bytes) % 16 == 0, f"len={len(out_bytes)}")
+    check("chunks_16b_aligned", all((c.offset % 16 == 0 and c.size % 16 == 0) for c in out.chunks))
     check("chunk_names", [c.name for c in out.chunks] == [c.name for c in tpl.chunks],
           str([c.name for c in out.chunks]))
     for ct, co in zip(tpl.chunks, out.chunks):
@@ -911,10 +959,20 @@ def verify_output(template_bytes: bytes, out_bytes: bytes, report: dict,
     for i in range(len(g0.meshes)):
         if g0.meshes[i].name != g1.meshes[i].name:
             check(f"mesh_name_{i}", False, f"{g0.meshes[i].name} != {g1.meshes[i].name}")
-        if g0.meshes[i].material_index != g1.meshes[i].material_index:
-            check(f"mesh_mat_{i}", False)
-        if g0.moeg[i].raw != g1.moeg[i].raw:
-            check(f"moeg_raw_{i}", False)
+        if i < len(g0.meshes) - 1:
+            if g0.meshes[i].material_index != g1.meshes[i].material_index:
+                check(f"mesh_mat_{i}", False)
+            if g0.moeg[i].raw != g1.moeg[i].raw:
+                check(f"moeg_raw_{i}", False)
+        else:
+            # Last MOEG absorbs 0..15 bytes of GEOM 16-byte chunk alignment padding.
+            nb = g0.moeg[i].name.encode("latin-1")
+            npos = g0.moeg[i].raw.find(nb)
+            exact_len = npos + len(nb) + 1 + 43
+            check("moeg_last_core_preserved",
+                  g0.moeg[i].raw[:exact_len] == g1.moeg[i].raw[:exact_len])
+            check("moeg_last_pad_zero",
+                  all(b == 0 for b in g1.moeg[i].raw[exact_len:]) and len(g1.moeg[i].raw) - exact_len < 16)
     check("names_materials_moeg_preserved", True)
 
     # Kept meshes byte/value identical.
@@ -926,16 +984,24 @@ def verify_output(template_bytes: bytes, out_bytes: bytes, report: dict,
         check(f"kept_index_{i}", ib0.data == ib1.data and ib0.count == ib1.count
               and ib0.fmt == ib1.fmt)
 
-    # Collapsed meshes: 3 identical zero verts at origin, 1 degenerate tri.
+    # Collapsed meshes: identical zero verts at origin, 1 degenerate tri,
+    # preserving vertex count for morph-enabled MOEG slots.
     for i in report["collapsed_indices"]:
         m = g1.meshes[i]
         vs = g1.mesh_vertices(m)
         idx = g1.mesh_indices(m)
-        ok = (len(vs) == 3 and len(idx) == 3 and set(idx) == {0, 1, 2}
+        expected_vc = g0.streams[i].count if moeg_has_morph(g0.moeg[i]) else 3
+        ok = (len(vs) == expected_vc and len(idx) == 3 and set(idx) == {0, 1, 2}
               and m.tri_count == 1
               and all(v["pos"] == (0.0, 0.0, 0.0) for v in vs)
               and len({v["pos"] for v in vs}) == 1)
-        check(f"collapsed_mesh_{i}", ok)
+        check(f"collapsed_mesh_{i}", ok, f"vc={len(vs)} expected={expected_vc}")
+
+    # Every morph-enabled slot must retain its exact original vertex count.
+    for i in range(len(g0.meshes)):
+        if moeg_has_morph(g0.moeg[i]):
+            check(f"morph_vcount_preserved_{i}", g1.streams[i].count == g0.streams[i].count,
+                  f"{g1.streams[i].count} != {g0.streams[i].count}")
 
     # Targets: non-empty, valid indices, finite coords, unit normals, winding.
     target_stats = []
