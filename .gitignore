@@ -1,0 +1,43 @@
+# Large game dumps, ISOs, and extracted binary caches
+*.iso
+*.xex
+*.ast
+*.3do
+*.dat
+*.car
+*.mip
+*.xpr
+*.rsf
+*.dds
+*.tga
+*.png
+*.jpg
+*.obj
+*.mtl
+*.glb
+*.fbx
+*.zip
+*.7z
+
+# Keep docs images if explicitly added later
+!docs/images/*.png
+!docs/images/*.jpg
+
+# Working directories for extracted assets / builds
+work/
+extracted/
+build/
+dist/
+out/
+tmp/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
