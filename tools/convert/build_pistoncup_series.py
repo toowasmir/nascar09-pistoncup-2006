@@ -81,7 +81,7 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__f
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from tools.convert import car_to_n09, threedo_to_rsf, xpr_mip  # noqa: E402
+from tools.convert import car_to_n09, garage_banner, threedo_to_rsf, xpr_mip  # noqa: E402
 from tools.convert.build_add_driver import (  # noqa: E402
     Addition,
     repack_archive_with_additions,
@@ -487,14 +487,8 @@ def make_driverphoto(template_dds: bytes, livery_rgb: Image.Image,
                         fill=primary + (238,), outline=secondary + (255,), width=3)
     d.text((128, 36), sponsor_txt, font=font_spon, fill=secondary + (255,),
            anchor="mm", stroke_width=1, stroke_fill=dark + (255,))
-    # number badge (bottom-right)
-    num_txt = spec.number
-    font_num = _fit_font(d, num_txt, 70, 62, 64, stroke_width=2)
-    d.rounded_rectangle((160, 168, 242, 242), radius=16,
-                        fill=primary + (245,), outline=secondary + (255,), width=4)
-    d.text((201, 205), num_txt, font=font_num, fill=secondary + (255,),
-           anchor="mm", stroke_width=2, stroke_fill=dark + (235,))
-    # driver name plate (bottom-left)
+    # driver name plate (bottom-left; leave bottom-right open for NASCAR 09's
+    # own NUMBERBIG.XPR overlay so the number never overlaps the portrait!)
     driver_label = spec.driver.replace(",", "").upper()
     font_drv = _fit_font(d, driver_label, 132, 24, 18, stroke_width=0)
     d.rounded_rectangle((12, 198, 152, 242), radius=8,
@@ -821,12 +815,14 @@ def build_gdb_clones(misc_arc: bgfa.BGFAArchive) -> Dict[str, bytes]:
     return out
 
 
-def build_srs(sprint_srs_text: str, specs: Sequence[CarSpec]) -> bytes:
+def build_srs(sprint_srs_text: str, specs: Sequence[CarSpec],
+              camera_index: int = 7) -> bytes:
     default = next((s for s in specs if s.car_file.lower() == "mcq.cup.car"), specs[0])
     text = sprint_srs_text
     repls = [
         ("Series Index = 2", f"Series Index = {SERIES_INDEX}"),
         ("Series isDefault = 1", "Series isDefault = 0"),
+        ("Series Screen Camera Index = 4", f"Series Screen Camera Index = {camera_index}"),
         ("Series Display Name = Sprint Cup", f"Series Display Name = {SERIES_DISPLAY}"),
         ("Series Filter Properties = AND: Sprint",
          f"Series Filter Properties = AND: {SERIES_CLASS}"),
@@ -846,6 +842,7 @@ def build_srs(sprint_srs_text: str, specs: Sequence[CarSpec]) -> bytes:
     required = (
         b"Series Index = 3",
         b"Series isDefault = 0",
+        f"Series Screen Camera Index = {camera_index}".encode("latin-1"),
         b"Series Display Name = Piston Cup",
         b"Series Filter Properties = AND: PistonCup",
         b"Series Asset Name = PistonCup",
@@ -1530,7 +1527,18 @@ def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
             label="Piston Cup", number_text="06")
         check_xpr_mips(default_teamobjects, "series default TEAMOBJECTS",
                        templates["series_teamobjects"])
-        srs_bytes = build_srs(templates["srs"], specs)
+        # Build 3D garage hanging Piston Cup banner + dedicated Camera 7!
+        feb_entry = car_to_n09.find_entry_ci(boot_arc, "fegarage.feb")
+        gar_entry = car_to_n09.find_entry_ci(boot_arc, "garage.AST")
+        if feb_entry is None or gar_entry is None:
+            raise KeyError("fegarage.feb or garage.AST not found in qkl_boot.ast")
+        feb_raw = boot_arc.read_entry(feb_entry, verify=True)
+        gar_raw = boot_arc.read_entry(gar_entry, verify=True)
+        banner_cam_idx, patched_feb, patched_garage_ast = (
+            garage_banner.build_pistoncup_garage_banner(feb_raw, gar_raw)
+        )
+        print(f"    garage 3D Piston Cup hanging banner built -> Camera Index {banner_cam_idx}")
+        srs_bytes = build_srs(templates["srs"], specs, camera_index=banner_cam_idx)
         gdb_blobs = build_gdb_clones(misc_arc)
         logo_dir = os.path.join(assets_dir, "series")
         os.makedirs(logo_dir, exist_ok=True)
@@ -1727,6 +1735,8 @@ def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
         boot_repls = {
             veh_entry.index: small_outputs["vehicles.ast"],
             sw_entry.index: small_outputs["swappables.ast"],
+            feb_entry.index: patched_feb,
+            gar_entry.index: patched_garage_ast,
         }
         # EDB race events are filtered by the SRS/GDB "Series Filter Properties"
         # (AND: PistonCup) in sub_822A9120.  Stock EDBs only list Sprint/
