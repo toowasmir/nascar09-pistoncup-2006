@@ -3457,6 +3457,28 @@ def _xex_sha256() -> str:
 
 
 # ---------------------------------------------------------------------------
+def _resolve_pcrs_zip(zip_path: str, work_dir: str) -> str:
+    """Accept either PCRS2006.zip directly or the outer MediaFire release zip."""
+    abs_zip = os.path.abspath(zip_path)
+    if not os.path.isfile(abs_zip):
+        raise FileNotFoundError(f"PCRS2006 zip not found: {abs_zip}")
+    with zipfile.ZipFile(abs_zip, "r") as zf:
+        names = zf.namelist()
+        if any(n.lower().endswith("cars/cars.lst") or n.lower().endswith("make_a.3do")
+               for n in names):
+            return abs_zip
+        nested = [n for n in names if n.lower().endswith("pcrs2006.zip")]
+        if nested:
+            dst = os.path.join(work_dir, "PCRS2006.zip")
+            info = zf.getinfo(nested[0])
+            if not (os.path.isfile(dst) and os.path.getsize(dst) == info.file_size):
+                print(f"    unpacking nested {nested[0]} -> {dst} ...")
+                with zf.open(info, "r") as src, open(dst, "wb") as out:
+                    shutil.copyfileobj(src, out, 1024 * 1024)
+            return dst
+    raise BuildError(f"{abs_zip} does not contain PCRS2006 mod files or nested PCRS2006.zip")
+
+
 # Main build
 # ---------------------------------------------------------------------------
 def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
@@ -3476,6 +3498,7 @@ def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
         raise ValueError("--work-dir must not be the same as --extracted-dir")
     os.makedirs(work_dir, exist_ok=True)
     os.makedirs(out_dir, exist_ok=True)
+    zip_path = _resolve_pcrs_zip(zip_path, work_dir)
     repack_dir = os.path.join(work_dir, "repack")
     assets_dir = os.path.join(work_dir, "assets")
     os.makedirs(repack_dir, exist_ok=True)
