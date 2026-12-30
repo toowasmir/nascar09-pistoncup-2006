@@ -2497,7 +2497,7 @@ def verify_pistoncup_output(out_dir: str, specs: Sequence[CarSpec],
             check(f"veh_rating_fields:{spec.mfr}/{spec.folder}",
                   not missing_rating_lines,
                   f"missing/duplicate={missing_rating_lines}")
-            m_sw = re.search(r"(?m)^SpeedSpeedway=([0-9]+(?:\.[0-9]+)?)$",
+            m_sw = re.search(r"(?m)^SpeedSpeedway=([0-9]+(?:\.[0-9]+)?)\r?$",
                              veh_txt)
             if m_sw:
                 speedway_values.add(m_sw.group(1))
