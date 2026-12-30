@@ -193,6 +193,10 @@ global `PaceCar_exterior.rsf` in `qkl_misc`.  Piston Cup therefore gets:
   * `SeasonMode_PistonCup_Chase.gdb`, `SeasonMode_PistonCup_Preset{1,2,3}.gdb`
 * Root series art: `PistonCup_Logo.xpr`, `PistonCup_Logo3d.xpr`,
   `PistonCup_Background.xpr` (mirrors `Sprint_Logo.xpr` root convention).
+* Root `tirefcpc.xpr` ? Piston Cup-only white **LIGHTYEAR** tire sidewalls
+  (256x256x2 TX3D DXT3, 262,240 B; stereo slices for stationary + spinning
+  wheels). Vanilla `tireface.xpr` stays 100% byte-identical for the three stock
+  series (?7).
 * Showroom copies per car: `PISTONCUP\<MFR>\<MFR>_EXTERIOR.RSF` (custom body),
   `<FOLDER>_DRIVERPHOTO.DDS`, `<FOLDER>_NUMBERBIG.XPR`,
   `<NUMBER>-01\PAINT_COL.XPR`, `<NUMBER>-01\TEAMOBJECTS.XPR`.
@@ -232,6 +236,8 @@ global `PaceCar_exterior.rsf` in `qkl_misc`.  Piston Cup therefore gets:
   * `pistoncup\enginerestricted.ini`, `engineunrestricted.ini`,
     `gear_ratios.ini`, `headphysics.ini`
   * fallback stock `pistoncup\{chevy,dodge,ford,toyota}\<mfr>_exterior.rsf`
+    (their single `/tireFace.dds` TEXT reference is rewritten to
+    `/tirefcpc.dds` so every Piston Cup body uses the Lightyear sidewalls)
   * `settings\player\pistoncup - *.svm` (46) and
     `settings\ai\pistoncup - *.svm` (23)
   * `pistoncup\pistoncup_logo3d.xpr` (generated 256x256 DXT3 Piston Cup logo3D)
@@ -242,6 +248,10 @@ global `PaceCar_exterior.rsf` in `qkl_misc`.  Piston Cup therefore gets:
   `pistoncup\hicks\hicks_exterior.rsf` (make 6, 777,984 B).
   Each passes **321/321 verification checks**, all 161 mesh slots,
   73 tire/wheel slots byte-preserved, 84 collapsed/morph-safe, 16-byte aligned.
+  Every Piston Cup exterior body's `TEXT` chunk references `/tirefcpc.dds\0`
+  (exact 8-byte same-length stem swap; zero chunk-size/offset shift).
+* Root `tirefcpc.xpr` (same bytes as `qkl_boot.ast`'s root copy) so the on-track
+  loader finds the Piston Cup Lightyear tire sidewalls in `qkl_fe2ig.ast` too.
 
 ### 2.3 Generated artwork
 
@@ -553,7 +563,114 @@ real AI parameters with a deterministic per-driver seed
 
 ---
 
-## 7. Caveats / Future Hooks
+## 7. Piston Cup-Only Lightyear Tires (`tirefcpc.xpr`)
+
+All 43 Piston Cup cars display authentic white **LIGHTYEAR** tire sidewalls in
+both the garage and on track, stationary and spinning ? while Sprint Cup,
+Nationwide and Craftsman keep their 100% untouched Goodyear Eagle
+`tireface.xpr` tires.
+
+### 7.1 Source assets and measured radii
+
+* Vanilla `tireface.xpr` (root of both `qkl_boot.ast` and `qkl_fe2ig.ast`):
+  262,240 B, `TX3D` 256x256x2 `DXT3` (`format_byte=0x53`), tiled, single mip
+  level. `xpr.decode_xpr` returns two 256x256 RGBA slices:
+  * slice 0 = stationary wheel + yellow `GOODYEAR / EAGLE` sidewall + black
+    steel rim/spokes/lug nuts (with transparent alpha cutouts between spokes);
+  * slice 1 = spinning motion-blurred wheel + blurred sidewall ring.
+* PCRS2006.zip (read-only): `PCRS2006/slowgdyr_wc.mip` and
+  `PCRS2006/fastgdyr_wc.mip` decode via `mip_reader.decode_mip_image` to
+  1024x512 RGBA; the **left 512x512 square** contains the crisp white
+  `LIGHTYEAR / LIGHTYEAR` sidewall (slow) and the motion-blurred white
+  `LIGHTYEAR` ring (fast).
+* Measured pixel radii on the 256x256 template:
+  * outer opaque tire radius ~125.25 px (slice 0) / ~125.91 px (slice 1);
+  * inner-rim yellow pinstripe ring ~68.78 px (slice 0) / ~68.75 px (slice 1).
+* Measured white `LIGHTYEAR` text ring on the 512x512 crops (1st/50th/99th
+  percentile radius): slice 0 `177.2 / 195.5 / 213.6 px`; slice 1
+  `176.9 / 195.1 / 212.9 px`. A 0.5x resize maps the ring to
+  `88.6..106.8 px` (slice 0) and `88.5..106.4 px` (slice 1), matching the
+  original Goodyear sidewall lettering band (`~86..107 px`) inside the rubber
+  sidewall annulus.
+
+### 7.2 Compositing pipeline (`make_lightyear_tireface_xpr`)
+
+1. Decode `template_xpr` (both slices) and the two PCRS2006 MIPs (left 512x512).
+2. For each slice keep NASCAR 09's exact outer circular alpha mask and inner
+   rim/spokes/lug nuts, desaturating the inner rim to neutral steel (removes
+   the yellow Goodyear pinstripe with zero yellow residue; the ring reads as a
+   crisp dark-grey/silver edge).
+3. Resize the PCRS sidewall crop 512->256 with LANCZOS and apply an adaptive
+   black/white contrast stretch (black = 0.70 * median luminance, white =
+   99.5th percentile luminance) so `LIGHTYEAR` is bright white while rubber
+   stays dark.
+4. Feather-blend (smoothstep) from the desaturated inner rim into the PCRS
+   rubber sidewall from `pinstripe_r + 1.5 px` to `pinstripe_r + 5 px`,
+   preserving the template alpha for every pixel (including spoke cutouts).
+5. Re-encode with `xpr.patch_xpr(template_xpr, [s0, s1])`; output length is
+   asserted equal to 262,240 B, round-trip decoded with `xpr.decode_xpr`,
+   checked non-blank, checked against both target slices and checked to differ
+   significantly from vanilla Goodyear.
+6. Preview PNGs (`tirefcpc_s0.png`, `tirefcpc_s1.png`,
+   `tirefcpc_decoded_s0.png`, `tirefcpc_decoded_s1.png`) are written to
+   `--work-dir/assets/preview/`.
+
+Round-trip metrics (DXT3 decode of the built `tirefcpc.xpr`):
+
+| Slice | Round-trip MAE | Round-trip PSNR | vs vanilla MAE | vs vanilla PSNR |
+|---|---:|---:|---:|---:|
+| 0 stationary | 1.76 | 35.66 dB | 18.99 | 14.91 dB |
+| 1 spinning | 1.69 | 37.24 dB | 22.43 | 14.15 dB |
+
+### 7.3 Wiring into the archives (vanilla untouched)
+
+* `tools/convert/threedo_to_rsf.py` `inject_into_rsf(...,
+  tire_texture_stem="tirefcpc")` validates an 8-char ASCII alphanumeric/underscore
+  stem, asserts exactly one `/tireFace.dds\0` in the built RSF, replaces it
+  with `/tirefcpc.dds\0` (same length, zero chunk-size/offset/alignment shift),
+  asserts zero old references remain, and keeps all 321 `verify_output()`
+  checks passing (the `TEXT` chunk check expects the exact stem-swapped bytes).
+  CLI flag: `--tire-texture-stem`.
+* `build_pistoncup_series.convert_exterior_bodies` passes
+  `tire_texture_stem=TIRE_TEXTURE_STEM` (`"tirefcpc"`) for every converted
+  Piston Cup body (all 9 makes in `--preset full`, 3 in `--preset trio`).
+* The 4 cloned fallback `pistoncup\{chevy,dodge,ford,toyota}\*_exterior.rsf`
+  bodies are also rewritten to `/tirefcpc.dds\0`; Sprint originals are never
+  modified.
+* `Addition("tirefcpc.xpr", lightyear_xpr, "tireface.xpr")` is added to BOTH
+  `qkl_boot.ast` and `qkl_fe2ig.ast`; vanilla `tireface.xpr` is neither
+  replaced nor modified in either archive.
+* `verify_pistoncup_output` checks: `tirefcpc.xpr` present in both archives at
+  exact 262,240 B, `DXT3` 256x256x2 round-trip decodes, non-blank, differs from
+  vanilla (MAE >= 8, PSNR <= 25); vanilla `tireface.xpr` in both archives is
+  byte-identical to the `source_dir` entries and identical between boot/fe;
+  every `pistoncup\*_exterior.rsf` contains `/tirefcpc.dds\0` and no
+  `/tireFace.dds\0`.
+
+### 7.4 Verified Lightyear trio build (`work/lightyear_test/out`, 40.75 s)
+
+```
+python tools/convert/build_pistoncup_series.py \
+  --extracted-dir "D:\Games\NASCAR09-NOBK-Online\Game_Extracted_Vanilla" \
+  --zip "C:\Users\msbas\Desktop\Piston Cup 2006 + patcher by racerspeed22\PCRS2006.zip" \
+  --out-dir work/lightyear_test/out \
+  --work-dir work/lightyear_test/work --preset trio
+```
+
+* Exit 0, final verification **254/254 checks passed**.
+* `qkl_boot.ast`: 4286 -> 4353 entries (+67 added, 4 replaced), 187,953,705 B;
+  includes root `tirefcpc.xpr` + untouched vanilla `tireface.xpr`.
+* `qkl_fe2ig.ast`: 1502 -> 2013 entries (+474 added, +37 aliases, 90 replaced),
+  2,373,138,293 B; includes root `tirefcpc.xpr`, 3 custom bodies + 4 patched
+  fallback bodies all referencing `/tirefcpc.dds`.
+* Each of the 3 converted exterior bodies still passes **321/321 checks** with
+  the Lightyear tire stem applied.
+* Earlier ?3/?4/?5 counts predate the `tirefcpc.xpr` addition (one extra entry
+  per archive, plus two extra final verification checks per archive).
+
+---
+
+## 8. Caveats / Future Hooks
 
 * **In-game launch not part of this automated build**: the archive/texture/RSF
   checks are static; the guest-side claims (SeriesManager dynamic enumeration,
@@ -592,7 +709,7 @@ real AI parameters with a deterministic per-driver seed
   `--no-superspeedway-workaround` to build the legacy shared-EDB layout
   without any `PC_*` entries.
 
-## 8. Artifacts
+## 9. Artifacts
 
 * `work/pistoncup_series_test/out/` — ready-to-test modded game folder (trio).
 * `work/pistoncup_series_test/out_full/` — full 43-car roster build.
@@ -602,4 +719,7 @@ real AI parameters with a deterministic per-driver seed
 * `work/pistoncup_series_test/work/assets/` — PNG previews (series logos,
   background, team skins, portraits, paint sheets) and converted bodies under
   `work/bodies/`.
+* `work/lightyear_test/out/` ? verified Lightyear-tire trio build;
+  `work/lightyear_test/work/assets/preview/tirefcpc_{s0,s1,decoded_s0,decoded_s1}.png`
+  ? tire sidewall previews.
 * Logs: `work/pistoncup_series_test/build_trio.log`, `build_full.log`.

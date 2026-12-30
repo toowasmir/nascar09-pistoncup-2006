@@ -65,6 +65,7 @@ import argparse
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -100,8 +101,8 @@ from tools.convert.build_poc_mcqueen import (  # noqa: E402
     repack_archive_to_file,
     verify_repacked_archive,
 )
-from tools.nascar09 import bgfa, rsf  # noqa: E402
-from tools.nr2003 import car_reader  # noqa: E402
+from tools.nascar09 import bgfa, rsf, xpr  # noqa: E402
+from tools.nr2003 import car_reader, mip_reader  # noqa: E402
 
 DEFAULT_EXTRACTED_DIR = r"D:\Games\NASCAR09-NOBK-Online\Game_Extracted_Vanilla"
 DEFAULT_ZIP = car_to_n09.DEFAULT_ZIP
@@ -130,6 +131,14 @@ TPL_SERIES_TEAMOBJECTS = r"SPRINT\TEAMOBJECTS.XPR"
 TPL_PACECAR_PAINT = r"SPRINT\PACECAR\PAINT_COL.XPR"
 TPL_SPRINT_LOGO3D_FE = r"sprint\sprint_logo3d.xpr"
 TPL_EXTERIOR_RSF = r"sprint\ford\ford_exterior.rsf"
+
+# Piston Cup-only white LIGHTYEAR tire sidewalls (new 256x256x2 TX3D DXT3 XPR2).
+# Vanilla root tireface.xpr stays 100% untouched for Sprint/Nationwide/Craftsman.
+TIRE_TEXTURE_STEM = "tirefcpc"
+TIRE_TEMPLATE_ENTRY = "tireface.xpr"
+TIRE_ZIP_SLOW_MIP = "PCRS2006/slowgdyr_wc.mip"
+TIRE_ZIP_FAST_MIP = "PCRS2006/fastgdyr_wc.mip"
+TIRE_TEMPLATE_BYTES = 262240
 
 # Brand palette.
 SERIES_NAVY = (14, 28, 56)
@@ -1153,8 +1162,247 @@ def build_srs(sprint_srs_text: str, specs: Sequence[CarSpec],
 
 
 # ---------------------------------------------------------------------------
-# Exterior RSF bodies (NR2003 make_a.3do -> NASCAR 09 RSF)
+# Piston Cup-only Lightyear tire sidewalls (tirefcpc.xpr)
 # ---------------------------------------------------------------------------
+def _tire_outer_radius(img: Image.Image) -> float:
+    """Measured outer opaque tire radius in pixels (99.9th percentile)."""
+    w, h = img.size
+    cx, cy = (w - 1) * 0.5, (h - 1) * 0.5
+    px = img.load()
+    radii = []
+    for y in range(h):
+        for x in range(w):
+            if px[x, y][3] > 128:
+                radii.append(math.hypot(x - cx, y - cy))
+    if not radii:
+        raise BuildError("tire template slice has no opaque pixels")
+    radii.sort()
+    return radii[int(len(radii) * 0.999)]
+
+
+def _tire_pinstripe_radius(img: Image.Image, outer_r: float) -> float:
+    """Measured radius of the inner-rim yellow pinstripe ring."""
+    w, h = img.size
+    cx, cy = (w - 1) * 0.5, (h - 1) * 0.5
+    px = img.load()
+    hist: Dict[int, float] = {}
+    for y in range(h):
+        for x in range(w):
+            r, g, b, a = px[x, y]
+            if a <= 128:
+                continue
+            rr = math.hypot(x - cx, y - cy)
+            # Pinstripe sits between the steel spokes and rubber sidewall.
+            if 0.42 * outer_r < rr < 0.62 * outer_r:
+                yellowness = (r + g) * 0.5 - b
+                if yellowness > 15:
+                    k = int(round(rr))
+                    hist[k] = hist.get(k, 0.0) + yellowness
+    if not hist:
+        raise BuildError("could not measure tire rim pinstripe radius")
+    peak = max(hist, key=hist.get)
+    num = den = 0.0
+    for k in range(peak - 2, peak + 3):
+        v = hist.get(k, 0.0)
+        num += k * v
+        den += v
+    return num / den if den else float(peak)
+
+
+def _tire_text_ring_radii(img: Image.Image) -> Tuple[float, float, float, float]:
+    """Measure the bright LIGHTYEAR text ring (1st, 50th, 99th percentile radius)."""
+    w, h = img.size
+    cx, cy = (w - 1) * 0.5, (h - 1) * 0.5
+    px = img.load()
+    lums = []
+    for y in range(h):
+        for x in range(w):
+            r, g, b, _a = px[x, y]
+            lums.append(0.299 * r + 0.587 * g + 0.114 * b)
+    lums.sort()
+    lo = lums[int(len(lums) * 0.50)]
+    hi = lums[int(len(lums) * 0.995)]
+    thresh = max(60.0, (lo + hi) * 0.5)
+    radii = []
+    for y in range(h):
+        for x in range(w):
+            r, g, b, _a = px[x, y]
+            if 0.299 * r + 0.587 * g + 0.114 * b > thresh:
+                radii.append(math.hypot(x - cx, y - cy))
+    if not radii:
+        raise BuildError("could not measure LIGHTYEAR text ring radius")
+    radii.sort()
+    return (radii[int(len(radii) * 0.01)],
+            radii[len(radii) // 2],
+            radii[int(len(radii) * 0.99)],
+            float(len(radii)))
+
+
+def _tire_levels(img: Image.Image) -> Image.Image:
+    """Contrast-stretch a decoded PCRS sidewall so white lettering pops."""
+    w, h = img.size
+    src = img.convert("RGBA").load()
+    lums = sorted(
+        0.299 * src[x, y][0] + 0.587 * src[x, y][1] + 0.114 * src[x, y][2]
+        for y in range(h) for x in range(w))
+    black = lums[int(len(lums) * 0.50)] * 0.70
+    white = max(lums[int(len(lums) * 0.995)], black + 32.0)
+    inv = 1.0 / (white - black)
+    out = Image.new("RGBA", (w, h))
+    dst = out.load()
+    for y in range(h):
+        for x in range(w):
+            r, g, b, a = src[x, y]
+            lum = 0.299 * r + 0.587 * g + 0.114 * b
+            v = (lum - black) * inv
+            if v <= 0.0:
+                c = 0
+            elif v >= 1.0:
+                c = 255
+            else:
+                c = int(v * 255.0 + 0.5)
+            dst[x, y] = (c, c, c, a)
+    return out
+
+
+def _smoothstep(e0: float, e1: float, x: float) -> float:
+    if e1 <= e0:
+        return 1.0 if x >= e1 else 0.0
+    t = (x - e0) / (e1 - e0)
+    if t <= 0.0:
+        return 0.0
+    if t >= 1.0:
+        return 1.0
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _tire_sidewall_source(zf: zipfile.ZipFile, entry: str) -> Image.Image:
+    by_lower = {n.lower(): n for n in zf.namelist()}
+    actual = by_lower.get(entry.lower())
+    if actual is None:
+        raise BuildError(f"PCRS2006.zip is missing tire sidewall {entry!r}")
+    im = mip_reader.decode_mip_image(zf.read(actual)).convert("RGBA")
+    if im.size != (1024, 512):
+        raise BuildError(f"{entry}: expected 1024x512 decode, got {im.size}")
+    # The left 512x512 square contains the full circular tire sidewall.
+    return im.crop((0, 0, 512, 512))
+
+
+def make_lightyear_tireface_xpr(template_xpr: bytes, zip_path: str,
+                                preview_dir: Optional[str] = None) -> bytes:
+    """Build Piston Cup-only tirefcpc.xpr from vanilla tireface.xpr template.
+
+    Keeps NASCAR 09's exact outer alpha mask and inner rim/spokes/lug nuts
+    (desaturated to remove the yellow Goodyear pinstripe) for both the
+    stationary (slice 0 -> slowgdyr_wc.mip) and spinning (slice 1 ->
+    fastgdyr_wc.mip) slices, while replacing the rubber sidewall annulus with
+    the crisp white PCRS2006 LIGHTYEAR sidewall.
+    """
+    frames, tex = xpr.decode_xpr(template_xpr)
+    if (tex.format_name != "DXT3" or tex.width != 256 or tex.height != 256 or
+            tex.depth != 2 or len(frames) != 2 or
+            any(f.size != (256, 256) for f in frames)):
+        raise BuildError(
+            f"tireface template mismatch: {tex.format_name} "
+            f"{tex.width}x{tex.height}x{tex.depth}, {len(frames)} slices")
+    if len(template_xpr) != TIRE_TEMPLATE_BYTES:
+        raise BuildError(
+            f"tireface template size {len(template_xpr)} != {TIRE_TEMPLATE_BYTES}")
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        slow_src = _tire_sidewall_source(zf, TIRE_ZIP_SLOW_MIP)
+        fast_src = _tire_sidewall_source(zf, TIRE_ZIP_FAST_MIP)
+
+    if preview_dir:
+        os.makedirs(preview_dir, exist_ok=True)
+
+    out_slices: List[Image.Image] = []
+    stats_lines: List[str] = []
+    for idx, (base_img, src_img, src_label) in enumerate((
+            (frames[0], slow_src, "slowgdyr_wc"),
+            (frames[1], fast_src, "fastgdyr_wc"))):
+        base = base_img.convert("RGBA")
+        w, h = base.size
+        cx, cy = (w - 1) * 0.5, (h - 1) * 0.5
+        outer_r = _tire_outer_radius(base)
+        pinstripe_r = _tire_pinstripe_radius(base, outer_r)
+        ring_p01, ring_med, ring_p99, ring_n = _tire_text_ring_radii(src_img)
+        scale = w / 512.0
+        mapped_p01, mapped_p99 = ring_p01 * scale, ring_p99 * scale
+        rim_full = pinstripe_r + 1.5
+        blend_end = pinstripe_r + 5.0
+        if not (blend_end < mapped_p01 and mapped_p99 < outer_r):
+            raise BuildError(
+                f"slice {idx}: LIGHTYEAR ring {mapped_p01:.1f}..{mapped_p99:.1f} "
+                f"outside sidewall annulus {blend_end:.1f}..{outer_r:.1f}")
+        pcr = _tire_levels(src_img.resize((w, h), Image.LANCZOS))
+        bpx = base.load()
+        ppx = pcr.load()
+        out = Image.new("RGBA", (w, h))
+        opx = out.load()
+        for y in range(h):
+            for x in range(w):
+                br, bg, bb, ba = bpx[x, y]
+                # Full inner rim desaturated -> zero yellow pinstripe residue.
+                lum = 0.299 * br + 0.587 * bg + 0.114 * bb
+                gr = int(lum + 0.5)
+                rr = math.hypot(x - cx, y - cy)
+                if rr <= rim_full:
+                    opx[x, y] = (gr, gr, gr, ba)
+                else:
+                    pr, pg, pb, _pa = ppx[x, y]
+                    t = _smoothstep(rim_full, blend_end, rr)
+                    if t >= 1.0:
+                        opx[x, y] = (pr, pg, pb, ba)
+                    elif t <= 0.0:
+                        opx[x, y] = (gr, gr, gr, ba)
+                    else:
+                        opx[x, y] = (
+                            int(gr + (pr - gr) * t + 0.5),
+                            int(gr + (pg - gr) * t + 0.5),
+                            int(gr + (pb - gr) * t + 0.5),
+                            ba)
+        out_slices.append(out)
+        stats_lines.append(
+            f"slice {idx} ({src_label}): outer_r={outer_r:.2f} "
+            f"pinstripe_r={pinstripe_r:.2f} ring_p01/med/p99="
+            f"{ring_p01:.1f}/{ring_med:.1f}/{ring_p99:.1f} (n={int(ring_n)}) "
+            f"-> mapped {mapped_p01:.1f}..{mapped_p99:.1f}")
+        if preview_dir:
+            out.save(os.path.join(preview_dir, f"{TIRE_TEXTURE_STEM}_s{idx}.png"))
+
+    patched = xpr.patch_xpr(template_xpr, out_slices)
+    if len(patched) != len(template_xpr) or len(patched) != TIRE_TEMPLATE_BYTES:
+        raise BuildError(
+            f"tirefcpc.xpr size changed: {len(patched)} vs {len(template_xpr)}")
+    dec, dtex = xpr.decode_xpr(patched)
+    if (len(dec) != 2 or any(im.size != (256, 256) for im in dec) or
+            dtex.format_name != "DXT3" or dtex.depth != 2):
+        raise BuildError("tirefcpc.xpr round-trip decode shape mismatch")
+    for idx, (target, got) in enumerate(zip(out_slices, dec)):
+        lo, hi = got.convert("L").getextrema()
+        if not (lo < 40 and hi > 200):
+            raise BuildError(f"tirefcpc slice {idx} looks blank (extrema {lo}..{hi})")
+        mae, psnr, _maxd = xpr.image_diff_stats(target, got)
+        if mae > 5.0 or psnr < 30.0:
+            raise BuildError(
+                f"tirefcpc slice {idx} round-trip mismatch: mae={mae:.2f} psnr={psnr:.2f}")
+        vmae, vpsnr, _vmax = xpr.image_diff_stats(frames[idx], got)
+        if vmae < 8.0 or vpsnr > 25.0:
+            raise BuildError(
+                f"tirefcpc slice {idx} too close to vanilla Goodyear: "
+                f"mae={vmae:.2f} psnr={vpsnr:.2f}")
+        stats_lines.append(
+            f"  slice {idx} round-trip mae={mae:.2f} psnr={psnr:.2f}dB, "
+            f"vs vanilla mae={vmae:.2f} psnr={vpsnr:.2f}dB")
+        if preview_dir:
+            got.save(os.path.join(
+                preview_dir, f"{TIRE_TEXTURE_STEM}_decoded_s{idx}.png"))
+    for line in stats_lines:
+        print(f"    {line}")
+    return patched
+
+
 def convert_exterior_bodies(zip_path: str, template_rsf_bytes: bytes,
                             make_to_mfr: Dict[int, str],
                             work_dir: str) -> Dict[int, dict]:
@@ -1184,8 +1432,9 @@ def convert_exterior_bodies(zip_path: str, template_rsf_bytes: bytes,
         cal = threedo_to_rsf.calibrate(nr_wheels, template_wheels, tpl.geom)
         shapes, excluded, _all = threedo_to_rsf.extract_nr_body_shapes(archive3do, make)
         converted = threedo_to_rsf.convert_shapes(shapes, cal)
-        out_bytes, rep = threedo_to_rsf.inject_into_rsf(template_rsf_bytes,
-                                                        converted, make)
+        out_bytes, rep = threedo_to_rsf.inject_into_rsf(
+            template_rsf_bytes, converted, make,
+            tire_texture_stem=TIRE_TEXTURE_STEM)
         ver = threedo_to_rsf.verify_output(template_rsf_bytes, out_bytes, rep, cal)
         if out_bytes[:4] != b"RSF\x00" or len(out_bytes) % 16 != 0:
             raise BuildError(f"make {make}: bad RSF header/alignment")
@@ -2177,6 +2426,16 @@ def _clone_sprint_shared_assets(fe_arc: bgfa.BGFAArchive) -> List[Addition]:
         if e is None:
             raise KeyError(f"qkl_fe2ig.ast: expected Sprint asset {src!r} not found")
         data = fe_arc.read_entry(e, verify=True)
+        if dst.lower().endswith("_exterior.rsf"):
+            old_tire = b"/tireFace.dds\x00"
+            new_tire = f"/{TIRE_TEXTURE_STEM}.dds\x00".encode("ascii")
+            if data.count(old_tire) != 1:
+                raise BuildError(
+                    f"{e.name}: expected exactly one tireFace reference, "
+                    f"found {data.count(old_tire)}")
+            data = data.replace(old_tire, new_tire)
+            if old_tire in data or data.count(new_tire) != 1:
+                raise BuildError(f"{e.name}: tire texture rewrite failed")
         if src.lower() == r"sprint\sprint.hdv":
             old_pm = b"PhysicalModelFile=Sprint.pm"
             new_pm = b"PhysicalModelFile=PistonCup.pm"
@@ -2426,6 +2685,45 @@ def verify_pistoncup_output(out_dir: str, specs: Sequence[CarSpec],
             raise AssertionError(f"verify_pistoncup_output: {name} {detail}")
 
     # --- default.xex ---
+    def _source_root_entry(ast_name: str, entry_name: str) -> Optional[bytes]:
+        if source_dir is None:
+            return None
+        p = car_to_n09._find_case_insensitive_file(source_dir, ast_name)
+        arc = bgfa.BGFAArchive(bgfa.SliceSource(p))
+        try:
+            e = car_to_n09.find_entry_ci(arc, entry_name)
+            return arc.read_entry(e, verify=True) if e is not None else None
+        finally:
+            arc.close()
+
+    def _check_tire_assets(prefix: str, vanilla_data: bytes, tire_data: bytes,
+                           src_vanilla: Optional[bytes]) -> None:
+        check(f"{prefix}_vanilla_tireface_size",
+              len(vanilla_data) == TIRE_TEMPLATE_BYTES,
+              f"{len(vanilla_data)}")
+        check(f"{prefix}_vanilla_tireface_unchanged",
+              src_vanilla is None or vanilla_data == src_vanilla,
+              f"len={len(vanilla_data)}")
+        check(f"{prefix}_tirefcpc_size",
+              len(tire_data) == TIRE_TEMPLATE_BYTES,
+              f"{len(tire_data)}")
+        vframes, _vtex = xpr.decode_xpr(vanilla_data)
+        tframes, ttex = xpr.decode_xpr(tire_data)
+        check(f"{prefix}_tirefcpc_shape",
+              len(tframes) == 2 and ttex.format_name == "DXT3" and
+              ttex.width == 256 and ttex.height == 256 and ttex.depth == 2 and
+              all(im.size == (256, 256) for im in tframes),
+              f"{len(tframes)} slices {ttex.format_name} "
+              f"{ttex.width}x{ttex.height}x{ttex.depth}")
+        for idx, (got, van) in enumerate(zip(tframes, vframes)):
+            lo, hi = got.convert("L").getextrema()
+            check(f"{prefix}_tirefcpc_s{idx}_nonblank", lo < 40 and hi > 200,
+                  f"extrema={lo}..{hi}")
+            mae, psnr, _maxd = xpr.image_diff_stats(van, got)
+            check(f"{prefix}_tirefcpc_s{idx}_differs_vanilla",
+                  mae >= 8.0 and psnr <= 25.0,
+                  f"mae={mae:.2f} psnr={psnr:.2f}")
+
     out_xex = os.path.join(out_dir, "default.xex")
     check("default_xex_sha256", _sha256_file(out_xex) == _xex_sha256(), "")
 
@@ -2460,6 +2758,11 @@ def verify_pistoncup_output(out_dir: str, specs: Sequence[CarSpec],
                      "PistonCup_Background.xpr",
                      r"SPRINT\PIT_CREW\TEXTURES\PITCREWFACE1_COL.XPR"):
             _read_entry_ci(boot, name)
+        boot_vanilla_tire = _read_entry_ci(boot, TIRE_TEMPLATE_ENTRY)
+        boot_tirefcpc = _read_entry_ci(boot, f"{TIRE_TEXTURE_STEM}.xpr")
+        _check_tire_assets(
+            "boot", boot_vanilla_tire, boot_tirefcpc,
+            _source_root_entry("qkl_boot.ast", TIRE_TEMPLATE_ENTRY))
 
         veh_arc = car_to_n09.open_archive_bytes(
             _read_entry_ci(boot, "vehicles.ast"), "vehicles.ast")
@@ -2774,6 +3077,15 @@ def verify_pistoncup_output(out_dir: str, specs: Sequence[CarSpec],
               fe_hashes == sorted(fe_hashes) or
               not sorted_flags.get("qkl_fe2ig.ast", False))
         check("qkl_fe2ig_unique_hashes", len(set(fe_hashes)) == len(fe_hashes))
+        fe_vanilla_tire = _read_entry_ci(fe, TIRE_TEMPLATE_ENTRY)
+        fe_tirefcpc = _read_entry_ci(fe, f"{TIRE_TEXTURE_STEM}.xpr")
+        _check_tire_assets(
+            "fe", fe_vanilla_tire, fe_tirefcpc,
+            _source_root_entry("qkl_fe2ig.ast", TIRE_TEMPLATE_ENTRY))
+        check("boot_fe_tireface_identical",
+              fe_vanilla_tire == boot_vanilla_tire)
+        check("boot_fe_tirefcpc_identical",
+              fe_tirefcpc == boot_tirefcpc)
         paint_arc = car_to_n09.open_archive_bytes(
             _read_entry_ci(fe, "paint.ast"), "paint.ast")
         sp_e = paint_arc.find_exact("SPRINT.AST")
@@ -2818,6 +3130,23 @@ def verify_pistoncup_output(out_dir: str, specs: Sequence[CarSpec],
                 data = arc_owner.read_entry(e, verify=True)
                 ok, mae = xpr_mips_acceptable(data)
                 check(f"paint_mips:{nm}", ok, f"max_mae={mae:.2f}")
+        pc_exterior_count = 0
+        pc_exterior_bad: List[str] = []
+        for e in fe.entries:
+            nm_low = e.name.replace("/", "\\").lower()
+            if not (nm_low.startswith("pistoncup\\") and
+                    nm_low.endswith("_exterior.rsf")):
+                continue
+            pc_exterior_count += 1
+            body_data = fe.read_entry(e, verify=True)
+            if (b"/tirefcpc.dds\x00" not in body_data or
+                    b"/tireFace.dds\x00" in body_data):
+                pc_exterior_bad.append(e.name)
+        check("fe_pistoncup_exterior_rsf_count", pc_exterior_count >= 4,
+              f"{pc_exterior_count}")
+        check("fe_pistoncup_exteriors_use_tirefcpc",
+              not pc_exterior_bad,
+              f"bad={pc_exterior_bad[:5]}")
         for nm in (r"PISTONCUP\PISTONCUP_LOGO.XPR",
                    r"PISTONCUP\TEAMOBJECTS.XPR",
                    r"PISTONCUP\PACECAR\PAINT_COL.XPR"):
@@ -3237,6 +3566,7 @@ def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
             "pacecar_paint": _read_entry_ci(sprint_arc, TPL_PACECAR_PAINT),
             "fe_logo3d": _read_entry_ci(fe_arc, TPL_SPRINT_LOGO3D_FE),
             "rsf_template": _read_entry_ci(fe_arc, TPL_EXTERIOR_RSF),
+            "tireface": _read_entry_ci(boot_arc, TIRE_TEMPLATE_ENTRY),
             "srs": _read_entry_ci(boot_arc, "SPRINT.SRS").decode("latin-1"),
         }
 
@@ -3273,6 +3603,11 @@ def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
         background_img.save(os.path.join(logo_dir, "PistonCup_Background.png"))
         xpr_mip.decode_xpr_mips(default_teamobjects)[0].save(
             os.path.join(logo_dir, "PistonCup_TeamObjects.png"))
+        # Piston Cup-only white LIGHTYEAR tire sidewalls (vanilla tireface untouched).
+        lightyear_dir = os.path.join(assets_dir, "preview")
+        os.makedirs(lightyear_dir, exist_ok=True)
+        lightyear_xpr = make_lightyear_tireface_xpr(
+            templates["tireface"], zip_path, preview_dir=lightyear_dir)
         report["steps"]["series_assets"] = {
             "srs_bytes": len(srs_bytes),
             "gdb_clones": {k: len(v) for k, v in gdb_blobs.items()},
@@ -3280,6 +3615,7 @@ def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
             "logo3d_bytes": len(logo3d_xpr),
             "background_bytes": len(background_xpr),
             "default_teamobjects_bytes": len(default_teamobjects),
+            "tirefcpc_bytes": len(lightyear_xpr),
         }
 
         # ---- 4. Convert NR2003 exterior bodies (one RSF per unique make) ----
@@ -3482,6 +3818,8 @@ def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
                      r"sprint\chevy\24\24_numberbig.xpr"),
             Addition("PistonCup_Background.xpr", background_xpr,
                      r"sprint\chevy\24\24_numberbig.xpr"),
+            Addition(f"{TIRE_TEXTURE_STEM}.xpr", lightyear_xpr,
+                     TIRE_TEMPLATE_ENTRY),
         ]
         # showroom copies of every added car + shared pit crew / damage files
         for spec in specs:
@@ -3615,6 +3953,8 @@ def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
         fe_adds += _clone_sprint_shared_assets(fe_arc)
         fe_adds.append(Addition(r"pistoncup\pistoncup_logo3d.xpr",
                                 logo3d_xpr, TPL_SPRINT_LOGO3D_FE))
+        fe_adds.append(Addition(f"{TIRE_TEXTURE_STEM}.xpr",
+                                lightyear_xpr, TIRE_TEMPLATE_ENTRY))
         fe_adds += ov_root_adds
         seen_fe = {a.name.upper() for a in fe_adds}
         for make, info in sorted(body_infos.items()):

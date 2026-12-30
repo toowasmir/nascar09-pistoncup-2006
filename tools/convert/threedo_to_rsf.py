@@ -778,7 +778,21 @@ def select_target_slots(g: "rsfmt.Geom") -> Dict[str, dict]:
     return targets
 
 
-def inject_into_rsf(template_bytes: bytes, converted: ConvertedMesh, make: int):
+def inject_into_rsf(template_bytes: bytes, converted: ConvertedMesh, make: int,
+                    tire_texture_stem: Optional[str] = None):
+    """Inject converted body geometry into a template exterior RSF.
+
+    ``tire_texture_stem`` optionally rewrites the single TEXT-chunk reference
+    ``/tireFace.dds\0`` to ``/<stem>.dds\0`` (exact same-length 8-byte stem
+    swap, so chunk sizes/alignment never move).
+    """
+    if tire_texture_stem is not None:
+        if (len(tire_texture_stem) != 8 or
+                not all(ch.isascii() and (ch.isalnum() or ch == "_")
+                        for ch in tire_texture_stem)):
+            raise ValueError(
+                "tire_texture_stem must be 8 ASCII alphanumeric/underscore "
+                f"characters, got {tire_texture_stem!r}")
     tpl = rsfmt.RSFFile(template_bytes)
     if not tpl.geom:
         raise ValueError("template RSF has no GEOM chunk")
@@ -903,9 +917,27 @@ def inject_into_rsf(template_bytes: bytes, converted: ConvertedMesh, make: int):
         else:
             chunks_out.append(c.raw)
     out_bytes = b"".join(chunks_out)
+    tire_patched = False
+    if tire_texture_stem is not None:
+        old_tire = b"/tireFace.dds\x00"
+        new_tire = f"/{tire_texture_stem}.dds\x00".encode("ascii")
+        if len(new_tire) != len(old_tire):
+            raise ValueError("tire texture stem replacement must stay same length")
+        before = out_bytes.count(old_tire)
+        if before != 1:
+            raise ValueError(
+                f"expected exactly one {old_tire!r} in built RSF, found {before}")
+        out_bytes = out_bytes.replace(old_tire, new_tire)
+        if out_bytes.count(old_tire) != 0:
+            raise ValueError("old tireFace.dds reference remains after rewrite")
+        if out_bytes.count(new_tire) != 1:
+            raise ValueError("new tire texture reference count != 1")
+        tire_patched = True
 
     report = {
         "make": make,
+        "tire_texture_stem": tire_texture_stem,
+        "tire_texture_patched": tire_patched,
         "template_size": len(template_bytes),
         "output_size": len(out_bytes),
         "targets": targets,
@@ -942,8 +974,18 @@ def verify_output(template_bytes: bytes, out_bytes: bytes, report: dict,
     check("chunks_16b_aligned", all((c.offset % 16 == 0 and c.size % 16 == 0) for c in out.chunks))
     check("chunk_names", [c.name for c in out.chunks] == [c.name for c in tpl.chunks],
           str([c.name for c in out.chunks]))
+    tire_stem = report.get("tire_texture_stem")
     for ct, co in zip(tpl.chunks, out.chunks):
-        if ct.name != "GEOM":
+        if ct.name == "GEOM":
+            continue
+        if ct.name == "TEXT" and tire_stem:
+            expected_text = ct.raw.replace(
+                b"/tireFace.dds\x00",
+                f"/{tire_stem}.dds\x00".encode("ascii"))
+            check(f"chunk_preserved_{ct.name}",
+                  expected_text != ct.raw and co.raw == expected_text,
+                  f"tire stem {tire_stem!r}: {len(ct.raw)} vs {len(co.raw)}")
+        else:
             check(f"chunk_preserved_{ct.name}", ct.raw == co.raw,
                   f"{len(ct.raw)} vs {len(co.raw)}")
     check("header_preserved", out.header == tpl.header)
@@ -1290,6 +1332,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--preview-dir", default=None,
                     help="optional directory for side.png/top.png/front.png previews")
     ap.add_argument("--json", default=None, help="optional JSON report path")
+    ap.add_argument("--tire-texture-stem", default=None,
+                    help="optional 8-char tire texture stem; rewrites "
+                         "/tireFace.dds to /<stem>.dds in the TEXT chunk")
     args = ap.parse_args(argv)
 
     try:
@@ -1318,7 +1363,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         shapes, excluded, _all_shapes = extract_nr_body_shapes(archive, args.make)
         converted = convert_shapes(shapes, cal)
-        out_bytes, report = inject_into_rsf(template_bytes, converted, args.make)
+        out_bytes, report = inject_into_rsf(
+            template_bytes, converted, args.make,
+            tire_texture_stem=args.tire_texture_stem)
         verification = verify_output(template_bytes, out_bytes, report, cal)
 
         out_path = Path(args.out)
