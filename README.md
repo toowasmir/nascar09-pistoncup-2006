@@ -24,16 +24,30 @@ Open-source build pipeline and reverse-engineering toolkit that adds **Piston Cu
 
 ---
 
-## Quick Start (1-Click Windows Installer)
+## Quick Start (1-Click Windows `.exe` — No Python Required!)
 
-### Prerequisites
+### Option 1 — Standalone `.exe` Installer *(Recommended — Easiest)*
+No Python, no Pillow, no terminal commands needed!
+
+1. **Download the Installer:** [**`PistonCup2006_Installer.exe` (GitHub Releases)**](https://github.com/toowasmir/nascar09-pistoncup-2006/releases/latest) *(~20 MB, open-source — built directly from [`tools/gui_installer.py`](tools/gui_installer.py) via [`tools/build_exe.ps1`](tools/build_exe.ps1))*
+2. **Download the NR2003 Cars Pack:** [**`Piston Cup 2006 + no patcher by racerspeed22.zip` (MediaFire, ~120 MB)**](https://www.mediafire.com/file/psa298r0128n30q/Piston+Cup+2006+++no+patcher+by+racerspeed22.zip/file) — leave it as `.zip`!
+3. Close `nascar09.exe`, double-click **`PistonCup2006_Installer.exe`**, and click **"Modu Kur / Güncelle (43 Araç)"** (~1–2 minutes).
+   - Works from **any drive (`C:\`, `D:\`, `E:\`)**, Turkish folder names/spaces, **any `*.iso` filename**, AND **already-extracted `Game\default.xex`** folders!
+   - Never touches `nascar09.exe`, `nascar09.toml`, `userdata/`, or saves.
+   - Use **"Normal Oyuna Dön (Vanilla / Online)"** inside the app (or `Switch_To_Vanilla_ISO.bat` in your game folder) anytime before joining non-modded online rooms.
+
+---
+
+### Option 2 — Open-Source Script Installer (`install_pistoncup.bat`, Python 3.10+)
+
+#### Prerequisites
 1. **Windows 10/11** with **Python 3.10+** ([python.org](https://www.python.org/downloads/) — check *"Add python.exe to PATH"*). Only dependency is `Pillow>=10.0.0` — the installer automatically verifies real DDS DXT5 encoding and upgrades Pillow if needed.
 2. Your legal **NASCAR 09 (Xbox 360 Europe / PAL)** installation running via **NOBK.Online (`nascar09recomp`)** in **any folder on any drive** (e.g. `C:\Games\NASCAR09`, `D:\Games\NASCAR09-NOBK-Online`, etc.) — supports **both** any `*.iso` file in `Game\` **and** already-extracted `Game\default.xex` + `*.ast` files!
 3. The NR2003 **Piston Cup 2006 (No Patcher)** community mod by **racerspeed22**:
    - **Download:** [Piston Cup 2006 + no patcher by racerspeed22.zip (MediaFire)](https://www.mediafire.com/file/psa298r0128n30q/Piston+Cup+2006+++no+patcher+by+racerspeed22.zip/file)
    - *(No need to unzip — our installer & builder accept either the downloaded MediaFire `.zip` directly or the inner `PCRS2006.zip`!)*
 
-### Install
+#### Install
 1. Download or clone this repository (Code → Download ZIP) and extract it anywhere.
 2. Close `nascar09.exe` and double-click **`install_pistoncup.bat`**.
    - Auto-scans all local drives for your NASCAR 09 folder and the Piston Cup `.zip` (opens a Windows folder/file picker if not auto-found).
