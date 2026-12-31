@@ -259,7 +259,8 @@ def _read_manifest(game_dir: Path) -> Optional[dict]:
     mp = game_dir / MANIFEST_NAME
     if not mp.is_file():
         return None
-    return json.loads(mp.read_text(encoding="utf-8"))
+    # Use utf-8-sig to handle manifests written by PowerShell 5.1 Set-Content -Encoding UTF8 (UTF-8 BOM).
+    return json.loads(mp.read_text(encoding="utf-8-sig"))
 
 
 def _detect_iso_state(root: Path, game_dir: Path) -> dict:
@@ -730,7 +731,10 @@ def launch_gui() -> int:
             status_var.set("NASCAR 09 klasörünü seçin")
             status_lbl.configure(fg="#fbbf24")
             return
-        code, msg = detect_mode_status(p)
+        try:
+            code, msg = detect_mode_status(p)
+        except Exception as exc:
+            code, msg = "mixed", f"Durum okunamadı ({exc})"
         status_var.set(msg)
         color_map = {
             "modded": "#34d399",
