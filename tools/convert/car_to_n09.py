@@ -46,7 +46,7 @@ from tools.nascar09 import bgfa, xpr as base_xpr  # noqa: E402
 from tools.nr2003 import car_reader  # noqa: E402
 from tools.nr2003.mip_reader import MipTexture  # noqa: E402
 
-DEFAULT_ZIP = r"C:\Users\msbas\Desktop\Piston Cup 2006 + patcher by racerspeed22\PCRS2006.zip"
+DEFAULT_ZIP = "PCRS2006.zip"
 DEFAULT_CAR = "mcq.cup.car"
 DEFAULT_SLOT = "FORD/99"
 RUSTEZE_RED = (220, 20, 20)

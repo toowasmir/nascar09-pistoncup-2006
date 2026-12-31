@@ -1,30 +1,29 @@
 <#
 .SYNOPSIS
-    Safely switch NASCAR 09 NOBK.Online between Vanilla ISO mode and Modded
-    extracted-game-files mode.
+    Safely switch NASCAR 09 NOBK.Online between Vanilla mode and Piston Cup 2006
+    Modded mode without touching NOBK Online files, settings, or saves.
 
 .DESCRIPTION
-    Vanilla mode : the untouched "NASCAR 09 (Europe).iso" sits in the Game
-                   folder and NO modded game files are present.
-    Modded mode  : the untouched ISO is MOVED (same-volume rename, never
-                   copied-over or deleted) into Game_Vanilla_ISO, and
-                   hardlinks (copy fallback) of the modded extracted files
-                   from Game_Modded are placed in the Game folder.
+    Supports BOTH vanilla layouts used by NOBK Online:
+      1) ISO layout        : any *.iso file sits in Game\ (parked untouched in
+                             Game_Vanilla_ISO\ while Modded mode is active).
+      2) Extracted layout  : default.xex + 6 qkl/storages .ast files sit directly
+                             in Game\ with no .iso (backed up untouched in
+                             Game_Extracted_Vanilla\ while Modded mode is active).
 
-    The ISO is NEVER deleted or overwritten.  A small manifest file in the
-    Game folder (".pistoncup_mod_manifest.json") records exactly which files
-    the switcher linked/copied so restoring Vanilla mode removes only those.
-
-    If nascar09.toml contains a game path key (game_dir / nascar_game_path /
-    game_path), it is honoured (read-only); otherwise the default
-    <Root>\Game folder is used (NOBK auto-detects the ISO or extracted files
-    there).
+    Safety guarantees:
+      - NEVER touches nascar09.exe, nascar09.toml, userdata/, logs, or saves.
+      - NEVER deletes or overwrites any .iso file (same-volume atomic Move-Item).
+      - Refuses to switch while nascar09.exe is running.
+      - Verifies default.xex SHA-256 (NASCAR 09 Europe PAL) before switching.
+      - Tracks every modded file in Game\.pistoncup_mod_manifest.json so
+        restoring Vanilla mode removes ONLY mod-managed files.
 
 .PARAMETER Mode
     Modded, Vanilla or Status (default Status).
 
 .PARAMETER Root
-    Install root, default D:\Games\NASCAR09-NOBK-Online.
+    NASCAR 09 NOBK Online install folder (auto-detected if omitted).
 
 .PARAMETER GameDir
     Override the Game folder (default: from nascar09.toml or <Root>\Game).
@@ -37,23 +36,24 @@
     Folder where the untouched ISO is parked while Modded mode is active
     (default <Root>\Game_Vanilla_ISO).
 
-.PARAMETER IsoName
-    ISO filename, default "NASCAR 09 (Europe).iso".
+.PARAMETER VanillaExtractedDir
+    Folder holding the untouched extracted vanilla files
+    (default <Root>\Game_Extracted_Vanilla).
 
-.EXAMPLE
-    .\tools\switch_game_mode.ps1 -Mode Status
-    .\tools\switch_game_mode.ps1 -Mode Modded
-    .\tools\switch_game_mode.ps1 -Mode Vanilla
+.PARAMETER IsoName
+    Optional explicit ISO filename. If omitted, any single *.iso file in Game\
+    or Game_Vanilla_ISO\ is detected automatically.
 #>
 [CmdletBinding()]
 param(
     [ValidateSet('Modded', 'Vanilla', 'Status')]
     [string]$Mode = 'Status',
-    [string]$Root = 'D:\Games\NASCAR09-NOBK-Online',
+    [string]$Root = '',
     [string]$GameDir = '',
     [string]$ModdedDir = '',
     [string]$VanillaIsoDir = '',
-    [string]$IsoName = 'NASCAR 09 (Europe).iso',
+    [string]$VanillaExtractedDir = '',
+    [string]$IsoName = '',
     [switch]$Force
 )
 
@@ -76,6 +76,42 @@ function Write-Warn([string]$msg) { Write-Host "[warn]   $msg" -ForegroundColor 
 function Fail([string]$msg) {
     Write-Host "[ERROR]  $msg" -ForegroundColor Red
     exit 1
+}
+
+function Find-DefaultRoot {
+    # 1. Right next to this script (when deployed as <GameRoot>\PistonCup_Switcher.ps1)
+    if ($PSScriptRoot -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'nascar09.exe') -PathType Leaf)) {
+        return $PSScriptRoot
+    }
+    # 2. Parent of script directory
+    if ($PSScriptRoot) {
+        $parent = Split-Path -Parent $PSScriptRoot
+        if ($parent -and (Test-Path -LiteralPath (Join-Path $parent 'nascar09.exe') -PathType Leaf)) {
+            return $parent
+        }
+    }
+    # 3. Scan common folders across all fixed drives
+    $drives = @()
+    try {
+        $drives = @([System.IO.DriveInfo]::GetDrives() |
+            Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady } |
+            ForEach-Object { $_.RootDirectory.FullName })
+    } catch {
+        $drives = @('C:\', 'D:\')
+    }
+    $folderNames = @('NASCAR09-NOBK-Online', 'NASCAR09', 'NASCAR 09', 'NASCAR09-NOBK')
+    foreach ($drv in $drives) {
+        foreach ($sub in @('', 'Games')) {
+            $base = if ($sub) { Join-Path $drv $sub } else { $drv }
+            foreach ($fn in $folderNames) {
+                $cand = Join-Path $base $fn
+                if (Test-Path -LiteralPath (Join-Path $cand 'nascar09.exe') -PathType Leaf) {
+                    return $cand
+                }
+            }
+        }
+    }
+    return ''
 }
 
 function Resolve-GameDirFromToml {
@@ -113,15 +149,30 @@ function Get-FileSha256([string]$Path) {
 }
 
 function Test-RequiredName([string]$Name) {
-    if ($RequiredFiles -contains $Name.ToLowerInvariant()) { return $true }
-    return $false
+    return ($RequiredFiles -contains $Name.ToLowerInvariant())
+}
+
+function Test-HasAllRequiredFiles([string]$DirPath) {
+    if (-not (Test-Path -LiteralPath $DirPath -PathType Container)) { return $false }
+    foreach ($f in $RequiredFiles) {
+        $p = Join-Path $DirPath $f
+        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return $false }
+        if ((Get-Item -LiteralPath $p).Length -le 0) { return $false }
+    }
+    return $true
+}
+
+function Test-DirHasValidXex([string]$DirPath) {
+    $xex = Join-Path $DirPath 'default.xex'
+    if (-not (Test-Path -LiteralPath $xex -PathType Leaf)) { return $false }
+    return ((Get-FileSha256 $xex) -eq $ExpectedXexSha256)
 }
 
 function Get-Manifest {
     $path = Join-Path $GameDir $ManifestName
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
     try {
-        return Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+        return Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
     } catch {
         Fail "manifest $path is corrupt: $($_.Exception.Message)"
     }
@@ -152,40 +203,87 @@ function Get-ModdedReadiness {
 }
 
 function Get-IsoState {
-    $inGame = Join-Path $GameDir $IsoName
-    $inPark = Join-Path $VanillaIsoDir $IsoName
-    $g = $null; $p = $null
-    if (Test-Path -LiteralPath $inGame -PathType Leaf) {
-        $g = Get-Item -LiteralPath $inGame
-    }
-    if (Test-Path -LiteralPath $inPark -PathType Leaf) {
-        $p = Get-Item -LiteralPath $inPark
-    }
-    $otherIsos = @()
+    $gameIsos = @()
+    $parkIsos = @()
     if (Test-Path -LiteralPath $GameDir -PathType Container) {
-        $otherIsos = @(Get-ChildItem -LiteralPath $GameDir -Filter '*.iso' -File |
-            Where-Object { $_.Name -ne $IsoName } | ForEach-Object { $_.Name })
+        $gameIsos = @(Get-ChildItem -LiteralPath $GameDir -Filter '*.iso' -File -ErrorAction SilentlyContinue)
     }
+    if (Test-Path -LiteralPath $VanillaIsoDir -PathType Container) {
+        $parkIsos = @(Get-ChildItem -LiteralPath $VanillaIsoDir -Filter '*.iso' -File -ErrorAction SilentlyContinue)
+    }
+
+    $resolvedName = $IsoName
+    if (-not $resolvedName) {
+        $m = Get-Manifest
+        if ($m -and $m.iso_name) {
+            $resolvedName = [string]$m.iso_name
+        } elseif ($gameIsos.Count -eq 1) {
+            $resolvedName = $gameIsos[0].Name
+        } elseif ($parkIsos.Count -eq 1) {
+            $resolvedName = $parkIsos[0].Name
+        } elseif ($gameIsos.Count -gt 1) {
+            # Pick the largest .iso as candidate and report others as conflicts
+            $sorted = @($gameIsos | Sort-Object Length -Descending)
+            $resolvedName = $sorted[0].Name
+        } elseif ($parkIsos.Count -gt 1) {
+            $sorted = @($parkIsos | Sort-Object Length -Descending)
+            $resolvedName = $sorted[0].Name
+        }
+    }
+
+    $g = $null
+    $p = $null
+    if ($resolvedName) {
+        $inGame = Join-Path $GameDir $resolvedName
+        $inPark = Join-Path $VanillaIsoDir $resolvedName
+        if (Test-Path -LiteralPath $inGame -PathType Leaf) { $g = Get-Item -LiteralPath $inGame }
+        if (Test-Path -LiteralPath $inPark -PathType Leaf) { $p = Get-Item -LiteralPath $inPark }
+    }
+    $otherInGame = @($gameIsos | Where-Object { $_.Name -ne $resolvedName } | ForEach-Object { $_.Name })
     return [pscustomobject]@{
-        InGame = $g
-        InPark = $p
-        OtherIsosInGame = $otherIsos
+        ResolvedName    = $resolvedName
+        InGame          = $g
+        InPark          = $p
+        OtherIsosInGame = $otherInGame
     }
+}
+
+function Get-VanillaMode {
+    $m = Get-Manifest
+    if ($m -and $m.PSObject.Properties['vanilla_mode'] -and $m.vanilla_mode) {
+        return [string]$m.vanilla_mode
+    }
+    $iso = Get-IsoState
+    if ($iso.InGame -or $iso.InPark) {
+        return 'iso'
+    }
+    if (Test-HasAllRequiredFiles $VanillaExtractedDir) {
+        return 'extracted'
+    }
+    if (-not $m -and (Test-HasAllRequiredFiles $GameDir)) {
+        return 'extracted'
+    }
+    return 'none'
 }
 
 function Get-ModeDescription {
     $m = Get-Manifest
     $iso = Get-IsoState
-    $moddedFilesInGame = @($RequiredFiles | Where-Object {
+    $vMode = Get-VanillaMode
+    $filesInGame = @($RequiredFiles | Where-Object {
         Test-Path -LiteralPath (Join-Path $GameDir $_) -PathType Leaf
     })
-    if ($m -and $moddedFilesInGame.Count -gt 0 -and $iso.InPark -and -not $iso.InGame) {
-        return 'Modded'
+    if ($m -and $filesInGame.Count -gt 0) {
+        if ($vMode -eq 'iso' -and $iso.InPark -and -not $iso.InGame) { return 'Modded (ISO parked)' }
+        if ($vMode -eq 'extracted' -and (Test-HasAllRequiredFiles $VanillaExtractedDir)) { return 'Modded (Vanilla extracted backed up)' }
     }
-    if (-not $m -and $iso.InGame -and $moddedFilesInGame.Count -eq 0) {
-        return 'Vanilla'
+    if (-not $m -and $vMode -eq 'iso' -and $iso.InGame -and $filesInGame.Count -eq 0) {
+        return 'Vanilla (ISO)'
     }
-    if (-not $m -and $iso.InPark -and -not $iso.InGame -and $moddedFilesInGame.Count -eq 0) {
+    if (-not $m -and $vMode -eq 'extracted' -and $filesInGame.Count -eq $RequiredFiles.Count) {
+        return 'Vanilla (Extracted files)'
+    }
+    if (-not $m -and $iso.InPark -and -not $iso.InGame -and $filesInGame.Count -eq 0) {
         return 'Vanilla (ISO parked, no modded files)'
     }
     return 'Mixed/Needs attention'
@@ -193,20 +291,26 @@ function Get-ModeDescription {
 
 function Show-Status {
     Write-Host '================ NASCAR 09 game mode status ================'
-    Write-Host "Root          : $Root"
-    Write-Host "GameDir       : $GameDir"
-    if ($script:GameDirSource) { Write-Host "                ($script:GameDirSource)" }
-    Write-Host "ModdedDir     : $ModdedDir"
-    Write-Host "VanillaIsoDir : $VanillaIsoDir"
+    Write-Host "Root                : $Root"
+    Write-Host "GameDir             : $GameDir"
+    if ($script:GameDirSource) { Write-Host "                      ($script:GameDirSource)" }
+    Write-Host "ModdedDir           : $ModdedDir"
+    Write-Host "VanillaIsoDir       : $VanillaIsoDir"
+    Write-Host "VanillaExtractedDir : $VanillaExtractedDir"
+    $vMode = Get-VanillaMode
+    Write-Host "Vanilla layout      : $vMode"
     $iso = Get-IsoState
     if ($iso.InGame) {
-        Write-Host ("ISO in Game   : {0} ({1:N0} bytes, modified {2})" -f $iso.InGame.FullName, $iso.InGame.Length, $iso.InGame.LastWriteTime)
-    } else { Write-Host 'ISO in Game   : (none)' }
+        Write-Host ("ISO in Game         : {0} ({1:N0} bytes)" -f $iso.InGame.FullName, $iso.InGame.Length)
+    } else { Write-Host 'ISO in Game         : (none)' }
     if ($iso.InPark) {
-        Write-Host ("ISO parked    : {0} ({1:N0} bytes, modified {2})" -f $iso.InPark.FullName, $iso.InPark.Length, $iso.InPark.LastWriteTime)
-    } else { Write-Host 'ISO parked    : (none)' }
+        Write-Host ("ISO parked          : {0} ({1:N0} bytes)" -f $iso.InPark.FullName, $iso.InPark.Length)
+    } else { Write-Host 'ISO parked          : (none)' }
     if ($iso.OtherIsosInGame.Count -gt 0) {
         Write-Warn ("Other .iso files in Game folder: " + ($iso.OtherIsosInGame -join ', '))
+    }
+    if (Test-HasAllRequiredFiles $VanillaExtractedDir) {
+        Write-Ok "Vanilla extracted backup ready ($VanillaExtractedDir)"
     }
     $problems = @(Get-ModdedReadiness)
     if ($problems.Count -eq 0) {
@@ -217,19 +321,11 @@ function Show-Status {
     }
     $manifestPath = Join-Path $GameDir $ManifestName
     if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
-        Write-Host "Manifest      : PRESENT ($manifestPath)"
-        $m = Get-Manifest
-        if ($m -and $m.files) {
-            foreach ($f in $m.files) {
-                $exists = Test-Path -LiteralPath (Join-Path $GameDir $f.name) -PathType Leaf
-                Write-Host ("                {0} <- {1} ({2}) [{3}]" -f $f.name, $f.source, $f.method, $(if ($exists) { 'present' } else { 'MISSING' }))
-            }
-        }
+        Write-Host "Manifest            : PRESENT ($manifestPath)"
     } else {
-        Write-Host "Manifest      : (none)"
+        Write-Host "Manifest            : (none)"
     }
-    $modeNow = Get-ModeDescription
-    Write-Host "Detected mode : $modeNow"
+    Write-Host ("Detected mode       : {0}" -f (Get-ModeDescription))
     Write-Host '============================================================'
 }
 
@@ -239,7 +335,6 @@ function Remove-ManifestFiles {
     foreach ($f in $Manifest.files) {
         $name = [string]$f.name
         if (-not $name) { continue }
-        # Safety: only plain filenames, never anything ISO-like or path traversal.
         if ($name -match '[\\/]' -or $name -match '\.\.' -or $name.ToLowerInvariant().EndsWith('.iso')) {
             Fail "refusing to remove unsafe manifest entry: $name"
         }
@@ -254,7 +349,48 @@ function Remove-ManifestFiles {
     }
 }
 
+function Link-OrCopySet {
+    param([string]$SourceDir, [string]$DestDir)
+    $placed = @()
+    foreach ($f in $RequiredFiles) {
+        $src = Join-Path $SourceDir $f
+        $dest = Join-Path $DestDir $f
+        $method = 'hardlink'
+        try {
+            New-Item -ItemType HardLink -Path $dest -Target $src -ErrorAction Stop | Out-Null
+        } catch {
+            $method = 'copy'
+            Copy-Item -LiteralPath $src -Destination $dest -ErrorAction Stop
+        }
+        if (-not (Test-Path -LiteralPath $dest -PathType Leaf)) {
+            throw "link/copy produced no file: $dest"
+        }
+        $srcItem = Get-Item -LiteralPath $src
+        $dstItem = Get-Item -LiteralPath $dest
+        if ($dstItem.Length -ne $srcItem.Length) {
+            throw "size mismatch after $method for $f"
+        }
+        $placed += [pscustomobject]@{
+            name   = $f
+            source = $src
+            method = $method
+            size   = $dstItem.Length
+        }
+        Write-Info "$f <- $src ($method, $($dstItem.Length) bytes)"
+    }
+    return ,$placed
+}
+
+function Assert-GameClosed {
+    if ($Force) { return }
+    $procs = @(Get-Process -Name nascar09 -ErrorAction SilentlyContinue)
+    if ($procs.Count -gt 0) {
+        Fail "NASCAR 09 (nascar09.exe) is currently running. Close the game first before switching modes."
+    }
+}
+
 function Switch-ToModded {
+    Assert-GameClosed
     Write-Info "Switching to MODDED mode ..."
     if (-not (Test-Path -LiteralPath $GameDir -PathType Container)) {
         Fail "GameDir does not exist: $GameDir"
@@ -263,189 +399,234 @@ function Switch-ToModded {
     if ($problems.Count -gt 0) {
         Fail ("Modded build not ready:`n  - " + ($problems -join "`n  - "))
     }
+
     $iso = Get-IsoState
     if ($iso.OtherIsosInGame.Count -gt 0) {
-        Fail ("other .iso files in Game folder would confuse the game: " + ($iso.OtherIsosInGame -join ', '))
+        Fail ("multiple .iso files in Game folder would confuse the game: " + ($iso.OtherIsosInGame -join ', '))
     }
-    if (-not (Test-Path -LiteralPath $VanillaIsoDir -PathType Container)) {
-        New-Item -ItemType Directory -Path $VanillaIsoDir -Force | Out-Null
-    }
-    $isoGame = Join-Path $GameDir $IsoName
-    $isoPark = Join-Path $VanillaIsoDir $IsoName
+
     $manifest = Get-Manifest
+    $vMode = Get-VanillaMode
     $movedIso = $false
+    $isoGame = ''
+    $isoPark = ''
 
-    if ($iso.InGame -and $iso.InPark) {
-        Fail "ISO exists in BOTH Game and Game_Vanilla_ISO; refusing to overwrite/delete either. Resolve manually."
-    }
-    if (-not $iso.InGame -and -not $iso.InPark) {
-        Fail "untouched ISO not found in Game or Game_Vanilla_ISO; cannot safely switch to Modded mode (reversibility requires the vanilla ISO)."
-    }
-    if ($iso.InGame) {
-        # Move (rename) ISO; never copy-overwrite or delete.
-        $beforeSize = $iso.InGame.Length
-        Move-Item -LiteralPath $isoGame -Destination $isoPark -ErrorAction Stop
-        if (-not (Test-Path -LiteralPath $isoPark -PathType Leaf)) {
-            Fail "ISO move failed; destination not found: $isoPark"
+    if ($vMode -eq 'iso') {
+        if (-not (Test-Path -LiteralPath $VanillaIsoDir -PathType Container)) {
+            New-Item -ItemType Directory -Path $VanillaIsoDir -Force | Out-Null
         }
-        $after = Get-Item -LiteralPath $isoPark
-        if ($after.Length -ne $beforeSize) {
-            Fail "ISO size changed after move ($beforeSize -> $($after.Length)); aborting."
+        $isoGame = Join-Path $GameDir $iso.ResolvedName
+        $isoPark = Join-Path $VanillaIsoDir $iso.ResolvedName
+        if ($iso.InGame -and $iso.InPark) {
+            Fail "ISO exists in BOTH Game and Game_Vanilla_ISO; refusing to overwrite/delete either. Resolve manually."
         }
-        if (Test-Path -LiteralPath $isoGame -PathType Leaf) {
-            Fail "ISO still present in Game after move; aborting."
-        }
-        $movedIso = $true
-        Write-Ok ("ISO parked untouched: {0} ({1:N0} bytes)" -f $isoPark, $after.Length)
-    } else {
-        Write-Info "ISO already parked at $isoPark"
-    }
-
-    # Remove previous manifest-listed links, or refuse if conflicting unknown files exist.
-    if ($manifest) {
-        Remove-ManifestFiles $manifest
-        $manifestPath = Join-Path $GameDir $ManifestName
-        if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
-            Remove-Item -LiteralPath $manifestPath -Force
-        }
-    }
-    foreach ($f in $RequiredFiles) {
-        $dest = Join-Path $GameDir $f
-        if (Test-Path -LiteralPath $dest) {
-            if ($movedIso) {
-                # roll back ISO move before failing
-                try { Move-Item -LiteralPath $isoPark -Destination $isoGame -ErrorAction Stop } catch { }
+        if ($iso.InGame) {
+            $beforeSize = $iso.InGame.Length
+            Move-Item -LiteralPath $isoGame -Destination $isoPark -ErrorAction Stop
+            if (-not (Test-Path -LiteralPath $isoPark -PathType Leaf)) {
+                Fail "ISO move failed; destination not found: $isoPark"
             }
-            Fail "refusing to overwrite existing unmanaged file: $dest (move it away first or use -Mode Status to inspect)"
+            $after = Get-Item -LiteralPath $isoPark
+            if ($after.Length -ne $beforeSize) {
+                Fail "ISO size changed after move ($beforeSize -> $($after.Length)); aborting."
+            }
+            if (Test-Path -LiteralPath $isoGame -PathType Leaf) {
+                Fail "ISO still present in Game after move; aborting."
+            }
+            $movedIso = $true
+            Write-Ok ("ISO parked untouched: {0} ({1:N0} bytes)" -f $isoPark, $after.Length)
+        } else {
+            Write-Info "ISO already parked at $isoPark"
         }
+
+        if ($manifest) {
+            Remove-ManifestFiles $manifest
+            $mp = Join-Path $GameDir $ManifestName
+            if (Test-Path -LiteralPath $mp -PathType Leaf) { Remove-Item -LiteralPath $mp -Force }
+        }
+        foreach ($f in $RequiredFiles) {
+            $dest = Join-Path $GameDir $f
+            if (Test-Path -LiteralPath $dest) {
+                if ($movedIso) {
+                    try { Move-Item -LiteralPath $isoPark -Destination $isoGame -ErrorAction Stop } catch { }
+                }
+                Fail "refusing to overwrite existing unmanaged file: $dest (inspect with -Mode Status)"
+            }
+        }
+    } elseif ($vMode -eq 'extracted') {
+        # Ensure untouched vanilla extracted backup exists BEFORE removing Game\ files.
+        if (-not (Test-HasAllRequiredFiles $VanillaExtractedDir)) {
+            if ($manifest) {
+                Fail "Vanilla backup missing at $VanillaExtractedDir while a mod manifest is active. Cannot switch safely."
+            }
+            if (-not (Test-HasAllRequiredFiles $GameDir)) {
+                Fail "Neither an .iso nor a complete vanilla extracted file set was found in $GameDir."
+            }
+            if (-not (Test-DirHasValidXex $GameDir)) {
+                Fail "Game\default.xex does not match NASCAR 09 (Europe PAL) SHA-256; refusing to overwrite."
+            }
+            New-Item -ItemType Directory -Path $VanillaExtractedDir -Force | Out-Null
+            foreach ($f in $RequiredFiles) {
+                $src = Join-Path $GameDir $f
+                $dst = Join-Path $VanillaExtractedDir $f
+                Move-Item -LiteralPath $src -Destination $dst -ErrorAction Stop
+            }
+            Write-Ok "Untouched vanilla extracted files safely backed up to $VanillaExtractedDir"
+        } else {
+            if (-not (Test-DirHasValidXex $VanillaExtractedDir)) {
+                Fail "VanillaExtractedDir default.xex SHA-256 mismatch: $VanillaExtractedDir"
+            }
+            if ($manifest) {
+                Remove-ManifestFiles $manifest
+                $mp = Join-Path $GameDir $ManifestName
+                if (Test-Path -LiteralPath $mp -PathType Leaf) { Remove-Item -LiteralPath $mp -Force }
+            } else {
+                # Game\ currently has vanilla files (already backed up in VanillaExtractedDir).
+                # Remove only the 7 required files from Game\ if all 7 are verified backed up.
+                foreach ($f in $RequiredFiles) {
+                    $p = Join-Path $GameDir $f
+                    if (Test-Path -LiteralPath $p -PathType Leaf) {
+                        Remove-Item -LiteralPath $p -Force
+                    }
+                }
+            }
+        }
+    } else {
+        Fail "No untouched NASCAR 09 .iso or extracted vanilla files found in $GameDir, $VanillaIsoDir, or $VanillaExtractedDir."
     }
 
     $files = @()
     try {
-        foreach ($f in $RequiredFiles) {
-            $src = Join-Path $ModdedDir $f
-            $dest = Join-Path $GameDir $f
-            $method = 'hardlink'
-            try {
-                New-Item -ItemType HardLink -Path $dest -Target $src -ErrorAction Stop | Out-Null
-            } catch {
-                $method = 'copy'
-                Copy-Item -LiteralPath $src -Destination $dest -ErrorAction Stop
-            }
-            if (-not (Test-Path -LiteralPath $dest -PathType Leaf)) {
-                throw "link/copy produced no file: $dest"
-            }
-            $srcItem = Get-Item -LiteralPath $src
-            $dstItem = Get-Item -LiteralPath $dest
-            if ($dstItem.Length -ne $srcItem.Length) {
-                throw "size mismatch after $method for $f"
-            }
-            $files += [pscustomobject]@{
-                name   = $f
-                source = $src
-                method = $method
-                size   = $dstItem.Length
-            }
-            Write-Info "$f <- $src ($method, $($dstItem.Length) bytes)"
-        }
+        $files = Link-OrCopySet -SourceDir $ModdedDir -DestDir $GameDir
     } catch {
-        # Best-effort rollback of any files created so far.
         foreach ($entry in $files) {
             $p = Join-Path $GameDir $entry.name
             if (Test-Path -LiteralPath $p -PathType Leaf) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
         }
         if ($movedIso) {
             try { Move-Item -LiteralPath $isoPark -Destination $isoGame -ErrorAction Stop } catch { }
+        } elseif ($vMode -eq 'extracted' -and (Test-HasAllRequiredFiles $VanillaExtractedDir)) {
+            try { Link-OrCopySet -SourceDir $VanillaExtractedDir -DestDir $GameDir | Out-Null } catch { }
         }
         Fail "failed to install modded files: $($_.Exception.Message)"
     }
 
     $manifestObj = [pscustomobject]@{
-        version       = 1
-        created       = (Get-Date).ToString('o')
-        iso_name      = $IsoName
-        iso_parked_at = $isoPark
-        game_dir      = $GameDir
-        modded_dir    = $ModdedDir
-        files         = $files
+        version               = 2
+        created               = (Get-Date).ToString('o')
+        vanilla_mode          = $vMode
+        iso_name              = if ($vMode -eq 'iso') { $iso.ResolvedName } else { '' }
+        iso_parked_at         = if ($vMode -eq 'iso') { $isoPark } else { '' }
+        vanilla_extracted_dir = if ($vMode -eq 'extracted') { $VanillaExtractedDir } else { '' }
+        game_dir              = $GameDir
+        modded_dir            = $ModdedDir
+        files                 = $files
     }
     $manifestPath = Join-Path $GameDir $ManifestName
-    ($manifestObj | ConvertTo-Json -Depth 5) | Set-Content -LiteralPath $manifestPath -Encoding UTF8
-    Write-Ok "MODDED mode active. ISO untouched at $isoPark"
+    $jsonText = $manifestObj | ConvertTo-Json -Depth 5
+    [System.IO.File]::WriteAllText($manifestPath, $jsonText, [System.Text.UTF8Encoding]::new($false))
+    if ($vMode -eq 'iso') {
+        Write-Ok "MODDED mode active. Untouched ISO safely parked at $isoPark"
+    } else {
+        Write-Ok "MODDED mode active. Untouched vanilla files safely backed up at $VanillaExtractedDir"
+    }
     Show-Status
 }
 
 function Switch-ToVanilla {
+    Assert-GameClosed
     Write-Info "Switching to VANILLA mode ..."
     if (-not (Test-Path -LiteralPath $GameDir -PathType Container)) {
         Fail "GameDir does not exist: $GameDir"
     }
-    $isoGame = Join-Path $GameDir $IsoName
-    $isoPark = Join-Path $VanillaIsoDir $IsoName
     $manifest = Get-Manifest
     $iso = Get-IsoState
+    $vMode = Get-VanillaMode
 
-    if ($iso.InGame -and $iso.InPark) {
-        Fail "ISO exists in BOTH Game and Game_Vanilla_ISO; refusing to overwrite/delete either. Resolve manually."
-    }
-    if (-not $iso.InGame -and -not $iso.InPark) {
-        Fail "untouched ISO not found in Game or Game_Vanilla_ISO; refusing to remove modded files without a verified vanilla ISO."
-    }
-    if (-not $manifest -and -not $iso.InPark -and $iso.InGame) {
-        $modeNow = Get-ModeDescription
-        if ($modeNow -eq 'Vanilla') {
-            Write-Ok "Already in VANILLA mode; ISO is in $GameDir"
-            return
+    if ($vMode -eq 'iso') {
+        $isoGame = Join-Path $GameDir $iso.ResolvedName
+        $isoPark = Join-Path $VanillaIsoDir $iso.ResolvedName
+        if ($iso.InGame -and $iso.InPark) {
+            Fail "ISO exists in BOTH Game and Game_Vanilla_ISO; refusing to overwrite/delete either. Resolve manually."
         }
-    }
-
-    # Restore ISO first (never overwrite anything named .iso).
-    if ($iso.InPark) {
-        if (Test-Path -LiteralPath $isoGame) {
-            Fail "target ISO already exists: $isoGame; refusing to overwrite. Resolve manually."
+        if (-not $iso.InGame -and -not $iso.InPark) {
+            Fail "untouched ISO not found in Game or Game_Vanilla_ISO; refusing to remove modded files without a verified vanilla ISO."
         }
-        $beforeSize = $iso.InPark.Length
-        Move-Item -LiteralPath $isoPark -Destination $isoGame -ErrorAction Stop
-        if (-not (Test-Path -LiteralPath $isoGame -PathType Leaf)) {
-            Fail "failed to move ISO back to Game: $isoGame"
+        if (-not $manifest -and -not $iso.InPark -and $iso.InGame) {
+            $left = @($RequiredFiles | Where-Object { Test-Path -LiteralPath (Join-Path $GameDir $_) -PathType Leaf })
+            if ($left.Count -eq 0) {
+                Write-Ok "Already in VANILLA mode; ISO is in $GameDir"
+                return
+            }
         }
-        if ((Get-Item -LiteralPath $isoGame).Length -ne $beforeSize) {
-            Fail "ISO size changed while restoring to Game; aborting."
+        if ($iso.InPark) {
+            if (Test-Path -LiteralPath $isoGame) {
+                Fail "target ISO already exists: $isoGame; refusing to overwrite. Resolve manually."
+            }
+            $beforeSize = $iso.InPark.Length
+            Move-Item -LiteralPath $isoPark -Destination $isoGame -ErrorAction Stop
+            if (-not (Test-Path -LiteralPath $isoGame -PathType Leaf)) {
+                Fail "failed to move ISO back to Game: $isoGame"
+            }
+            if ((Get-Item -LiteralPath $isoGame).Length -ne $beforeSize) {
+                Fail "ISO size changed while restoring to Game; aborting."
+            }
+            Write-Ok ("ISO restored untouched: {0} ({1:N0} bytes)" -f $isoGame, $beforeSize)
+        } else {
+            Write-Info "ISO is already in Game: $isoGame"
         }
-        Write-Ok ("ISO restored untouched: {0} ({1:N0} bytes)" -f $isoGame, $beforeSize)
+        if ($manifest) {
+            Remove-ManifestFiles $manifest
+            $mp = Join-Path $GameDir $ManifestName
+            if (Test-Path -LiteralPath $mp -PathType Leaf) { Remove-Item -LiteralPath $mp -Force }
+        } else {
+            $left = @($RequiredFiles | Where-Object { Test-Path -LiteralPath (Join-Path $GameDir $_) -PathType Leaf })
+            if ($left.Count -gt 0) {
+                Fail ("unmanaged game files exist in Game without a manifest: " + ($left -join ', ') + ". Refusing to delete them automatically.")
+            }
+        }
+        $remaining = @($RequiredFiles | Where-Object { Test-Path -LiteralPath (Join-Path $GameDir $_) -PathType Leaf })
+        if ($remaining.Count -gt 0) {
+            Fail ("modded files still present after restore: " + ($remaining -join ', '))
+        }
+        Write-Ok "VANILLA mode restored. Untouched ISO is at $isoGame"
+        Show-Status
+    } elseif ($vMode -eq 'extracted') {
+        if (-not $manifest) {
+            if (Test-HasAllRequiredFiles $GameDir) {
+                Write-Ok "Already in VANILLA mode (extracted files in $GameDir)."
+                return
+            }
+        }
+        if (-not (Test-HasAllRequiredFiles $VanillaExtractedDir)) {
+            Fail "Vanilla extracted backup missing at $VanillaExtractedDir; refusing to remove modded files."
+        }
+        if (-not (Test-DirHasValidXex $VanillaExtractedDir)) {
+            Fail "Vanilla extracted backup default.xex SHA-256 mismatch: $VanillaExtractedDir"
+        }
+        if ($manifest) {
+            Remove-ManifestFiles $manifest
+            $mp = Join-Path $GameDir $ManifestName
+            if (Test-Path -LiteralPath $mp -PathType Leaf) { Remove-Item -LiteralPath $mp -Force }
+        }
+        Link-OrCopySet -SourceDir $VanillaExtractedDir -DestDir $GameDir | Out-Null
+        Write-Ok "VANILLA mode restored from untouched backup ($VanillaExtractedDir)."
+        Show-Status
     } else {
-        Write-Info "ISO is already in Game: $isoGame"
+        Fail "No untouched NASCAR 09 vanilla ISO or extracted backup found; cannot restore safely."
     }
-
-    if ($manifest) {
-        Remove-ManifestFiles $manifest
-        $manifestPath = Join-Path $GameDir $ManifestName
-        if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
-            Remove-Item -LiteralPath $manifestPath -Force
-        }
-    } else {
-        # No manifest: only safe if no modded extracted files are present.
-        $left = @($RequiredFiles | Where-Object {
-            Test-Path -LiteralPath (Join-Path $GameDir $_) -PathType Leaf
-        })
-        if ($left.Count -gt 0) {
-            Fail ("unmanaged game files exist in Game without a manifest: " + ($left -join ', ') +
-                  ". Refusing to delete them automatically.")
-        }
-    }
-    $remaining = @($RequiredFiles | Where-Object {
-        Test-Path -LiteralPath (Join-Path $GameDir $_) -PathType Leaf
-    })
-    if ($remaining.Count -gt 0) {
-        Fail ("modded files still present after restore: " + ($remaining -join ', '))
-    }
-    Write-Ok "VANILLA mode restored. Untouched ISO is at $isoGame"
-    Show-Status
 }
 
 # ---------------------------------------------------------------------------
 # Resolve paths
 # ---------------------------------------------------------------------------
+if (-not $Root) {
+    $Root = Find-DefaultRoot
+}
+if (-not $Root -or -not (Test-Path -LiteralPath $Root -PathType Container)) {
+    Fail "Could not find your NASCAR 09 NOBK Online folder. Pass -Root `"<path-to-NASCAR09-folder>`"."
+}
+
 if (-not $GameDir) {
     $fromToml = Resolve-GameDirFromToml -RootPath $Root
     if ($fromToml) {
@@ -453,11 +634,12 @@ if (-not $GameDir) {
         $script:GameDirSource = 'from nascar09.toml (read-only)'
     } else {
         $GameDir = Join-Path $Root 'Game'
-        $script:GameDirSource = 'default <Root>\Game (no game path key in nascar09.toml; NOBK auto-detects files there)'
+        $script:GameDirSource = 'default <Root>\Game'
     }
 }
-if (-not $ModdedDir)  { $ModdedDir = Join-Path $Root 'Game_Modded' }
-if (-not $VanillaIsoDir) { $VanillaIsoDir = Join-Path $Root 'Game_Vanilla_ISO' }
+if (-not $ModdedDir)           { $ModdedDir = Join-Path $Root 'Game_Modded' }
+if (-not $VanillaIsoDir)       { $VanillaIsoDir = Join-Path $Root 'Game_Vanilla_ISO' }
+if (-not $VanillaExtractedDir) { $VanillaExtractedDir = Join-Path $Root 'Game_Extracted_Vanilla' }
 
 if ([System.IO.Path]::GetFullPath($GameDir).TrimEnd('\') -ieq [System.IO.Path]::GetFullPath($ModdedDir).TrimEnd('\')) {
     Fail "GameDir and ModdedDir must be different folders"

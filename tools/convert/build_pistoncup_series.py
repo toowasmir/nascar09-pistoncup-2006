@@ -49,8 +49,8 @@ Presets:
 
 Usage:
     python tools/convert/build_pistoncup_series.py \
-        --extracted-dir "D:\\Games\\NASCAR09-NOBK-Online\\Game_Extracted_Vanilla" \
-        --zip "C:\\Users\\msbas\\Desktop\\Piston Cup 2006 + patcher by racerspeed22\\PCRS2006.zip" \
+        --extracted-dir "C:\\Games\\NASCAR09\\Game_Extracted_Vanilla" \
+        --zip "C:\\Downloads\\Piston Cup 2006 + no patcher by racerspeed22.zip" \
         --out-dir work/pistoncup_series_test/out \
         --work-dir work/pistoncup_series_test/work \
         [--preset trio|full]
@@ -62,6 +62,7 @@ under the git-ignored ``work/`` directory).
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import io
 import json
@@ -104,7 +105,7 @@ from tools.convert.build_poc_mcqueen import (  # noqa: E402
 from tools.nascar09 import bgfa, rsf, xpr  # noqa: E402
 from tools.nr2003 import car_reader, mip_reader  # noqa: E402
 
-DEFAULT_EXTRACTED_DIR = r"D:\Games\NASCAR09-NOBK-Online\Game_Extracted_Vanilla"
+DEFAULT_EXTRACTED_DIR = ""
 DEFAULT_ZIP = car_to_n09.DEFAULT_ZIP
 
 SERIES_TOKEN = "PISTONCUP"       # vehicle/paint path token (first \ token)
@@ -2591,8 +2592,27 @@ def build_full_specs(zip_path: str) -> Tuple[List[CarSpec], Dict[str, car_reader
 # ---------------------------------------------------------------------------
 # Per-car asset generation
 # ---------------------------------------------------------------------------
+_WORKER_TEMPLATES: Optional[dict] = None
+
+
+def _car_worker_init(templates: dict) -> None:
+    global _WORKER_TEMPLATES
+    _WORKER_TEMPLATES = templates
+
+
+def _car_worker_task(args: Tuple[CarSpec, str, bytes, str, bool]) -> Tuple[str, CarSpec, dict]:
+    spec, filename, raw_data, assets_dir, write_previews = args
+    if _WORKER_TEMPLATES is None:
+        raise RuntimeError("worker templates not initialized")
+    car = car_reader.CupCar.from_bytes(filename, raw_data)
+    assets = generate_car_assets(
+        spec, car, _WORKER_TEMPLATES, assets_dir, write_previews=write_previews)
+    return spec.car_file.lower(), spec, assets
+
+
 def generate_car_assets(spec: CarSpec, car: car_reader.CupCar,
-                        templates: dict, assets_dir: str) -> dict:
+                        templates: dict, assets_dir: str,
+                        write_previews: bool = True) -> dict:
     t0 = time.time()
     livery_rgba = car.livery_image().convert("RGBA")
     livery_rgb = livery_rgba.convert("RGB")
@@ -2632,12 +2652,13 @@ def generate_car_assets(spec: CarSpec, car: car_reader.CupCar,
 
     # save previews for inspection (work dir only)
     prev_dir = os.path.join(assets_dir, "preview", f"{spec.mfr.lower()}_{spec.folder}")
-    os.makedirs(prev_dir, exist_ok=True)
-    xpr_mip.decode_xpr_mips(paint_col)[0].save(os.path.join(prev_dir, "paint_col.png"))
-    xpr_mip.decode_xpr_mips(teamobjects)[0].save(os.path.join(prev_dir, "teamobjects.png"))
-    with Image.open(io.BytesIO(driverphoto)) as im:
-        im.convert("RGBA").save(os.path.join(prev_dir, "driverphoto.png"))
-    xpr_mip.decode_xpr_mips(numberbig)[0].save(os.path.join(prev_dir, "numberbig.png"))
+    if write_previews:
+        os.makedirs(prev_dir, exist_ok=True)
+        xpr_mip.decode_xpr_mips(paint_col)[0].save(os.path.join(prev_dir, "paint_col.png"))
+        xpr_mip.decode_xpr_mips(teamobjects)[0].save(os.path.join(prev_dir, "teamobjects.png"))
+        with Image.open(io.BytesIO(driverphoto)) as im:
+            im.convert("RGBA").save(os.path.join(prev_dir, "driverphoto.png"))
+        xpr_mip.decode_xpr_mips(numberbig)[0].save(os.path.join(prev_dir, "numberbig.png"))
 
     return {
         "veh": veh,
@@ -3483,9 +3504,13 @@ def _resolve_pcrs_zip(zip_path: str, work_dir: str) -> str:
 # ---------------------------------------------------------------------------
 def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
                            work_dir: Optional[str], preset: str = "trio",
-                           superspeedway_workaround: bool = True) -> dict:
+                           superspeedway_workaround: bool = True,
+                           jobs: int = 0,
+                           write_previews: bool = True) -> dict:
     if preset not in ("trio", "full"):
         raise ValueError(f"--preset must be trio or full, got {preset!r}")
+    if jobs <= 0:
+        jobs = max(1, min(os.cpu_count() or 1, 8))
     t_start = time.time()
     source_dir = os.path.abspath(extracted_dir)
     out_dir = os.path.abspath(out_dir)
@@ -3656,15 +3681,55 @@ def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
         }
 
         # ---- 5. Generate per-car assets ----
-        print(f"[5/10] generating per-car assets for {len(specs)} car(s) ...")
+        worker_count = max(1, min(jobs, len(specs)))
+        print(f"[5/10] generating per-car assets for {len(specs)} car(s) "
+              f"(workers={worker_count}, previews={'on' if write_previews else 'off'}) ...")
         assets_by_car: Dict[str, dict] = {}
-        for i, spec in enumerate(specs, 1):
-            car = cars_by_file[spec.car_file.lower()]
-            assets = generate_car_assets(spec, car, templates, assets_dir)
-            assets_by_car[spec.car_file.lower()] = assets
-            print(f"    [{i:2d}/{len(specs)}] {spec.mfr}/{spec.folder} {spec.driver} "
-                  f"#{spec.number} color={spec.color} sec={spec.sec_color} "
-                  f"({assets['seconds']}s)")
+        if worker_count == 1:
+            for i, spec in enumerate(specs, 1):
+                car = cars_by_file[spec.car_file.lower()]
+                assets = generate_car_assets(
+                    spec, car, templates, assets_dir, write_previews=write_previews)
+                assets_by_car[spec.car_file.lower()] = assets
+                print(f"    [{i:2d}/{len(specs)}] {spec.mfr}/{spec.folder} {spec.driver} "
+                      f"#{spec.number} color={spec.color} sec={spec.sec_color} "
+                      f"({assets['seconds']}s)", flush=True)
+        else:
+            worker_templates = {
+                k: templates[k] for k in (
+                    "veh", "alt", "paint_col", "teamobjects",
+                    "driverphoto", "numberbig", "numbersmall", "mapnumber",
+                )
+            }
+            spec_by_key = {s.car_file.lower(): s for s in specs}
+            tasks = [
+                (
+                    spec,
+                    cars_by_file[spec.car_file.lower()].filename,
+                    cars_by_file[spec.car_file.lower()].data,
+                    assets_dir,
+                    write_previews,
+                )
+                for spec in specs
+            ]
+            with concurrent.futures.ProcessPoolExecutor(
+                max_workers=worker_count,
+                initializer=_car_worker_init,
+                initargs=(worker_templates,),
+            ) as pool:
+                done_count = 0
+                futures = [pool.submit(_car_worker_task, t) for t in tasks]
+                for fut in concurrent.futures.as_completed(futures):
+                    key, updated_spec, assets = fut.result()
+                    done_count += 1
+                    main_spec = spec_by_key[key]
+                    main_spec.color = updated_spec.color
+                    main_spec.sec_color = updated_spec.sec_color
+                    assets_by_car[key] = assets
+                    print(f"    [{done_count:2d}/{len(specs)}] {main_spec.mfr}/{main_spec.folder} "
+                          f"{main_spec.driver} #{main_spec.number} "
+                          f"color={main_spec.color} sec={main_spec.sec_color} "
+                          f"({assets['seconds']}s)", flush=True)
         report["steps"]["cars"] = {
             s.car_file: {
                 "mfr": s.mfr, "folder": s.folder, "number": s.number,
@@ -4101,6 +4166,11 @@ def build_pistoncup_series(extracted_dir: str, zip_path: str, out_dir: str,
 # CLI
 # ---------------------------------------------------------------------------
 def main(argv: Optional[List[str]] = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     ap = argparse.ArgumentParser(
         description="Build the 4th NASCAR 09 series PISTONCUP.SRS (Piston Cup 2006)")
     ap.add_argument("--extracted-dir", default=DEFAULT_EXTRACTED_DIR,
@@ -4114,6 +4184,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--preset", choices=["trio", "full"], default="trio",
                     help="trio = McQueen #95 + King #43 + Hicks #86 (default); "
                          "full = all 43 active Cars.lst racers / 10 bodies")
+    ap.add_argument("--jobs", type=int, default=0,
+                    help="parallel worker processes for per-car textures (0 = auto, up to 8)")
+    ap.add_argument("--no-previews", dest="write_previews",
+                    action="store_false", default=True,
+                    help="skip writing per-car debug PNG previews under work/ (faster install)")
     ap.add_argument("--no-superspeedway-workaround", dest="superspeedway_workaround",
                     action="store_false", default=True,
                     help="disable the PC_<EVENT>.EDB/AST zero-copy 37-track "
@@ -4127,6 +4202,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             work_dir=args.work_dir,
             preset=args.preset,
             superspeedway_workaround=args.superspeedway_workaround,
+            jobs=args.jobs,
+            write_previews=args.write_previews,
         )
         return 0
     except Exception as exc:

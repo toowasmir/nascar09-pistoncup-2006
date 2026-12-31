@@ -27,39 +27,43 @@ Open-source build pipeline and reverse-engineering toolkit that adds **Piston Cu
 ## Quick Start (1-Click Windows Installer)
 
 ### Prerequisites
-1. **Windows 10/11** with **Python 3.10+** ([python.org](https://www.python.org/downloads/) — check *"Add python.exe to PATH"*). Only dependency is `Pillow` (auto-installed by the script, or `pip install -r requirements.txt`).
-2. Your legal **NASCAR 09 (Xbox 360)** installation running via **NOBK.Online (`nascar09recomp`)** with `NASCAR 09 (Europe).iso` in `Game\`.
+1. **Windows 10/11** with **Python 3.10+** ([python.org](https://www.python.org/downloads/) — check *"Add python.exe to PATH"*). Only dependency is `Pillow>=10.0.0` — the installer automatically verifies real DDS DXT5 encoding and upgrades Pillow if needed.
+2. Your legal **NASCAR 09 (Xbox 360 Europe / PAL)** installation running via **NOBK.Online (`nascar09recomp`)** in **any folder on any drive** (e.g. `C:\Games\NASCAR09`, `D:\Games\NASCAR09-NOBK-Online`, etc.) — supports **both** any `*.iso` file in `Game\` **and** already-extracted `Game\default.xex` + `*.ast` files!
 3. The NR2003 **Piston Cup 2006 (No Patcher)** community mod by **racerspeed22**:
    - **Download:** [Piston Cup 2006 + no patcher by racerspeed22.zip (MediaFire)](https://www.mediafire.com/file/psa298r0128n30q/Piston+Cup+2006+++no+patcher+by+racerspeed22.zip/file)
    - *(No need to unzip — our installer & builder accept either the downloaded MediaFire `.zip` directly or the inner `PCRS2006.zip`!)*
 
 ### Install
-1. Download or clone this repository.
-2. Double-click **`install_pistoncup.bat`** and follow the prompts (~3–4 minutes on first run; ends with **1,455 automated verification checks**).
-3. Launch **`nascar09.exe` → Select Series → Piston Cup**!
-4. Toggle back to vanilla anytime using **`Switch_To_Vanilla_ISO.bat`** (created in your game folder).
+1. Download or clone this repository (Code → Download ZIP) and extract it anywhere.
+2. Close `nascar09.exe` and double-click **`install_pistoncup.bat`**.
+   - Auto-scans all local drives for your NASCAR 09 folder and the Piston Cup `.zip` (opens a Windows folder/file picker if not auto-found).
+   - Auto-upgrades Pillow if needed, runs a fast **multi-core** build (~1–2 minutes; ends with **1,455 automated verification checks**), and cleans up temporary build files automatically.
+   - Never touches `nascar09.exe`, `nascar09.toml`, `userdata/`, or saves.
+3. Launch **`nascar09.exe` → RACE NOW → Select Series → Piston Cup**!
+4. Toggle back to vanilla anytime using **`Switch_To_Vanilla_ISO.bat`** (self-contained inside your game folder — keeps working even if you delete the downloaded repo folder).
 
 ### Manual CLI Build (Advanced)
 ```powershell
 pip install -r requirements.txt
 
-# 1. Extract your untouched ISO read-only once
+# 1. Extract your untouched ISO read-only once (skip if Game\ already has extracted vanilla files)
 python tools/convert/iso_extract.py `
-  --iso "D:\Games\NASCAR09-NOBK-Online\Game\NASCAR 09 (Europe).iso" `
-  --out-dir "D:\Games\NASCAR09-NOBK-Online\Game_Extracted_Vanilla"
+  --iso "C:\Games\NASCAR09\Game\NASCAR 09 (Europe).iso" `
+  --out-dir "C:\Games\NASCAR09\Game_Extracted_Vanilla"
 
-# 2. Build the full 43-car Piston Cup 2006 series
+# 2. Build the full 43-car Piston Cup 2006 series (multi-core)
 python tools/convert/build_pistoncup_series.py `
-  --extracted-dir "D:\Games\NASCAR09-NOBK-Online\Game_Extracted_Vanilla" `
+  --extracted-dir "C:\Games\NASCAR09\Game_Extracted_Vanilla" `
   --zip "<path-to>\Piston Cup 2006 + no patcher by racerspeed22.zip" `
-  --out-dir "D:\Games\NASCAR09-NOBK-Online\Game_Modded" `
+  --out-dir "C:\Games\NASCAR09\Game_Modded" `
   --work-dir work\pistoncup_full `
-  --preset full
+  --preset full `
+  --no-previews
 
 # 3. Activate Modded mode (or switch back to Vanilla / check Status)
-powershell -ExecutionPolicy Bypass -File .\tools\switch_game_mode.ps1 -Mode Modded
-powershell -ExecutionPolicy Bypass -File .\tools\switch_game_mode.ps1 -Mode Vanilla
-powershell -ExecutionPolicy Bypass -File .\tools\switch_game_mode.ps1 -Mode Status
+powershell -ExecutionPolicy Bypass -File .\tools\switch_game_mode.ps1 -Mode Modded -Root "C:\Games\NASCAR09"
+powershell -ExecutionPolicy Bypass -File .\tools\switch_game_mode.ps1 -Mode Vanilla -Root "C:\Games\NASCAR09"
+powershell -ExecutionPolicy Bypass -File .\tools\switch_game_mode.ps1 -Mode Status -Root "C:\Games\NASCAR09"
 ```
 
 ---

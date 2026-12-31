@@ -31,7 +31,7 @@ import time
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Tuple
 
-DEFAULT_ISO = r"D:\Games\NASCAR09-NOBK-Online\Game\NASCAR 09 (Europe).iso"
+DEFAULT_ISO = ""
 XDVDFS_MAGIC = b"MICROSOFT*XBOX*MEDIA"
 XDVDFS_KNOWN_BASES = (0, 0x2080000, 0xFD90000, 0x18300000)
 XEX_SHA256 = "0FBB43E48872BA4E3406363C35DE973CFA8BE451B5212647520C55AE607846C5"
