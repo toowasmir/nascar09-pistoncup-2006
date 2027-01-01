@@ -365,42 +365,80 @@ def calibrate(nr_wheels: Dict[str, NRWheelInfo], template_wheels: Dict[str, Temp
     tx = (st - sx * sy) / n
 
     # Vertical calibration:
-    # NR2003 PCRS2006 bodies already stand ~1.35-1.38 m tall (matching vanilla
-    # NASCAR 09 Ford's 1.380 m roof), whereas their oversized cartoon NR2003
-    # wheel radius (0.415 m vs NASCAR 09's 0.352 m) previously squashed bodies
-    # by su = 0.8495, dropping fenders below the rotating NASCAR 09 tires so
-    # tires poked through the hood/fenders during suspension compression.
-    # Keep natural vertical scale (su = 1.00) and ensure every make clears the
-    # ground skirt (Y_min >= 0.055 m; vanilla Ford is 0.078 m) and all 4 tire
-    # tops with >= 17 cm static fender clearance (vanilla Ford FL is +16.3 cm).
-    su = 1.0
-    tu = tpl_cy + 0.085 - su * nr_cz
+    # Keep su = tpl_radius / nr_radius (~0.8495) so every wheel-arch cutout hugs
+    # NASCAR 09's 0.352 m tires 1:1 with zero monster-truck wheel-well gap.
+    # Only if clean LOD_12000 tire tops actually poke above (or within 2.2 cm of)
+    # the body's fender triangles (Makes 2, 5/King, 6/Hicks), apply the exact
+    # minimal vertical micro-lift needed so clean makes (0, 1, 3, 4, 7, 8) stay
+    # 100% untouched (+0.0 cm).
+    su = tpl_radius / nr_radius
+    tu = tpl_cy - su * nr_cz
     if shapes:
-        raw_pts = [
-            v_add(threedo._mat_vec(sh.matrix, p), sh.translation)
-            for sh in shapes for p in sh.positions
-        ]
-        if raw_pts:
-            raw_zmin = min(p[2] for p in raw_pts)
-            tu_skirt = 0.055 - su * raw_zmin
-            tu_base = tpl_cy + 0.045 - su * nr_cz
-            tu_candidates = [tu_skirt, tu_base]
-            for w_grp, nr_key, target_top in (
-                (fl, "lfwheel", fl.bbox_max[1] + 0.173),
-                (fr, "rfwheel", fr.bbox_max[1] + 0.173),
-                (rl, "lrwheel", rl.bbox_max[1] + 0.188),
-                (rr, "rrwheel", rr.bbox_max[1] + 0.188),
-            ):
-                nr_w = nr_wheels[nr_key]
-                over_z = [
-                    p[2] for p in raw_pts
-                    if (w_grp.bbox_min[0] - 0.15) <= (sx * p[1] + tx) <= (w_grp.bbox_max[0] + 0.15)
-                    and abs((sl * p[0] + tl) - w_grp.center[2]) <= 0.18
-                    and p[2] > nr_w.center[2]
-                ]
-                if over_z:
-                    tu_candidates.append(target_top - su * max(over_z))
-            tu = max(tu_candidates)
+        # Collect clean LOD_12000 tire upper-cap vertices (exclude blown/torn/hub).
+        tire_top_pts: List[Tuple[float, float, float]] = []
+        for m in template_geom.meshes:
+            low = m.name.lower()
+            if not m.name.startswith("LOD_12000|") or "tire_" not in low:
+                continue
+            if "blown" in low or "torn" in low or "|hub|" in low or "tire_frame" in low:
+                continue
+            for v in template_geom.mesh_vertices(m):
+                p = v["pos"]
+                if p[1] > tpl_cy + tpl_radius * 0.60:
+                    tire_top_pts.append(p)
+        if tire_top_pts:
+            # Map raw body triangles into RSF space under the base (su, tu).
+            pts_rsf: List[Tuple[float, float, float]] = []
+            tris_rsf: List[Tuple[int, int, int]] = []
+            for sh in shapes:
+                base_idx = len(pts_rsf)
+                for p in sh.positions:
+                    pw = v_add(threedo._mat_vec(sh.matrix, p), sh.translation)
+                    pts_rsf.append((sx * pw[1] + tx, su * pw[2] + tu, sl * pw[0] + tl))
+                for ia, ib, ic in sh.triangles:
+                    tris_rsf.append((base_idx + ia, base_idx + ib, base_idx + ic))
+            # Filter to body triangles whose XZ bbox overlaps any tire XZ footprint.
+            tire_xz_boxes = [
+                (w.bbox_min[0] - 0.02, w.bbox_max[0] + 0.02,
+                 w.bbox_min[2] - 0.02, w.bbox_max[2] + 0.02)
+                for w in template_wheels.values()
+            ]
+            near_tris = []
+            for ia, ib, ic in tris_rsf:
+                ax, ay, az = pts_rsf[ia]
+                bx, by, bz = pts_rsf[ib]
+                cx, cy, cz = pts_rsf[ic]
+                if max(ay, by, cy) < tpl_cy:
+                    continue
+                tminx, tmaxx = min(ax, bx, cx), max(ax, bx, cx)
+                tminz, tmaxz = min(az, bz, cz), max(az, bz, cz)
+                for x0, x1, z0, z1 in tire_xz_boxes:
+                    if tmaxx >= x0 and tminx <= x1 and tmaxz >= z0 and tminz <= z1:
+                        near_tris.append((ax, ay, az, bx, by, bz, cx, cy, cz, tminx, tmaxx, tminz, tmaxz))
+                        break
+            max_poke = -999.0
+            for qx, qy, qz in tire_top_pts:
+                best_y = -999.0
+                for ax, ay, az, bx, by, bz, cx, cy, cz, x0, x1, z0, z1 in near_tris:
+                    if qx < x0 or qx > x1 or qz < z0 or qz > z1:
+                        continue
+                    denom_b = (bz - cz) * (ax - cx) + (cx - bx) * (az - cz)
+                    if abs(denom_b) < 1e-12:
+                        continue
+                    w0 = ((bz - cz) * (qx - cx) + (cx - bx) * (qz - cz)) / denom_b
+                    w1 = ((cz - az) * (qx - cx) + (ax - cx) * (qz - cz)) / denom_b
+                    w2 = 1.0 - w0 - w1
+                    if w0 >= -1e-5 and w1 >= -1e-5 and w2 >= -1e-5:
+                        y_hit = w0 * ay + w1 * by + w2 * cy
+                        if y_hit > best_y:
+                            best_y = y_hit
+                if best_y > tpl_cy:
+                    poke = qy - best_y
+                    if poke > max_poke:
+                        max_poke = poke
+            min_clearance = 0.022  # 2.2 cm above clean tire top
+            if max_poke > -min_clearance:
+                tu += (max_poke + min_clearance)
 
     # Template global bbox from all non-degenerate template mesh vertices.
     mn = [math.inf] * 3
