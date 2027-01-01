@@ -49,7 +49,7 @@ GITHUB_URL = "https://github.com/toowasmir/nascar09-pistoncup-2006"
 MANIFEST_NAME = ".pistoncup_mod_manifest.json"
 EXPECTED_XEX_SHA256 = iso_extract.XEX_SHA256
 REQUIRED_FILES = tuple(iso_extract.REQUIRED_FILES)
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.2"
 
 
 # ---------------------------------------------------------------------------

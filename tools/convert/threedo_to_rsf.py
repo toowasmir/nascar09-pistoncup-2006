@@ -329,7 +329,8 @@ def measure_template_wheels(g: "rsfmt.Geom") -> Dict[str, TemplateWheel]:
 
 
 def calibrate(nr_wheels: Dict[str, NRWheelInfo], template_wheels: Dict[str, TemplateWheel],
-              template_geom: "rsfmt.Geom") -> Calibration:
+              template_geom: "rsfmt.Geom",
+              shapes: Optional[Sequence[SourceShape]] = None) -> Calibration:
     fl = template_wheels["tire_front_left_Group"]
     fr = template_wheels["tire_front_right_Group"]
     rl = template_wheels["tire_rear_left_Group"]
@@ -346,8 +347,6 @@ def calibrate(nr_wheels: Dict[str, NRWheelInfo], template_wheels: Dict[str, Temp
     tpl_cy = (fl.center[1] + fr.center[1] + rl.center[1] + rr.center[1]) * 0.25
     nr_radius = sum(w.radius for w in nr_wheels.values()) / len(nr_wheels)
     nr_cz = sum(w.center[2] for w in nr_wheels.values()) / len(nr_wheels)
-    su = tpl_radius / nr_radius
-    tu = tpl_cy - su * nr_cz
 
     # Least-squares affine fit NR lateral y -> template lateral X over all 4 wheels.
     pairs = [
@@ -364,6 +363,44 @@ def calibrate(nr_wheels: Dict[str, NRWheelInfo], template_wheels: Dict[str, Temp
     denom = n * syy - sy * sy
     sx = (n * syt - sy * st) / denom
     tx = (st - sx * sy) / n
+
+    # Vertical calibration:
+    # NR2003 PCRS2006 bodies already stand ~1.35-1.38 m tall (matching vanilla
+    # NASCAR 09 Ford's 1.380 m roof), whereas their oversized cartoon NR2003
+    # wheel radius (0.415 m vs NASCAR 09's 0.352 m) previously squashed bodies
+    # by su = 0.8495, dropping fenders below the rotating NASCAR 09 tires so
+    # tires poked through the hood/fenders during suspension compression.
+    # Keep natural vertical scale (su = 1.00) and ensure every make clears the
+    # ground skirt (Y_min >= 0.055 m; vanilla Ford is 0.078 m) and all 4 tire
+    # tops with >= 17 cm static fender clearance (vanilla Ford FL is +16.3 cm).
+    su = 1.0
+    tu = tpl_cy + 0.085 - su * nr_cz
+    if shapes:
+        raw_pts = [
+            v_add(threedo._mat_vec(sh.matrix, p), sh.translation)
+            for sh in shapes for p in sh.positions
+        ]
+        if raw_pts:
+            raw_zmin = min(p[2] for p in raw_pts)
+            tu_skirt = 0.055 - su * raw_zmin
+            tu_base = tpl_cy + 0.045 - su * nr_cz
+            tu_candidates = [tu_skirt, tu_base]
+            for w_grp, nr_key, target_top in (
+                (fl, "lfwheel", fl.bbox_max[1] + 0.173),
+                (fr, "rfwheel", fr.bbox_max[1] + 0.173),
+                (rl, "lrwheel", rl.bbox_max[1] + 0.188),
+                (rr, "rrwheel", rr.bbox_max[1] + 0.188),
+            ):
+                nr_w = nr_wheels[nr_key]
+                over_z = [
+                    p[2] for p in raw_pts
+                    if (w_grp.bbox_min[0] - 0.15) <= (sx * p[1] + tx) <= (w_grp.bbox_max[0] + 0.15)
+                    and abs((sl * p[0] + tl) - w_grp.center[2]) <= 0.18
+                    and p[2] > nr_w.center[2]
+                ]
+                if over_z:
+                    tu_candidates.append(target_top - su * max(over_z))
+            tu = max(tu_candidates)
 
     # Template global bbox from all non-degenerate template mesh vertices.
     mn = [math.inf] * 3
@@ -1359,9 +1396,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         nr_wheels = extract_nr_wheels(archive, args.make)
         template_wheels = measure_template_wheels(tpl.geom)
-        cal = calibrate(nr_wheels, template_wheels, tpl.geom)
-
         shapes, excluded, _all_shapes = extract_nr_body_shapes(archive, args.make)
+        cal = calibrate(nr_wheels, template_wheels, tpl.geom, shapes=shapes)
         converted = convert_shapes(shapes, cal)
         out_bytes, report = inject_into_rsf(
             template_bytes, converted, args.make,

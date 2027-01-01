@@ -1430,8 +1430,8 @@ def convert_exterior_bodies(zip_path: str, template_rsf_bytes: bytes,
         if make < 0 or make >= n_states:
             raise BuildError(f"make {make} out of range (make_a.3do has {n_states} states)")
         nr_wheels = threedo_to_rsf.extract_nr_wheels(archive3do, make)
-        cal = threedo_to_rsf.calibrate(nr_wheels, template_wheels, tpl.geom)
         shapes, excluded, _all = threedo_to_rsf.extract_nr_body_shapes(archive3do, make)
+        cal = threedo_to_rsf.calibrate(nr_wheels, template_wheels, tpl.geom, shapes=shapes)
         converted = threedo_to_rsf.convert_shapes(shapes, cal)
         out_bytes, rep = threedo_to_rsf.inject_into_rsf(
             template_rsf_bytes, converted, make,
